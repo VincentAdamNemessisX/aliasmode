@@ -535,10 +535,26 @@ export class AgentControlSession {
     return await (this.deps.firefoxCall ?? callFirefoxOwner)(launch.firefoxOwner, operation, payload);
   }
 
+  /**
+   * Certified status for roster answers. A stored launch row is not proof that a
+   * browser is alive; only the launcher's fresh proof is. Doubles that predate
+   * the proof ledger fall back to the row.
+   */
+  private launchStatus(profileId: string): { running: boolean; state: "running" | "uncertain" | "closed" } {
+    const snapshot = (this.deps.launcher as {
+      launchSnapshot?: (id: string) => { running: boolean; state: "running" | "uncertain" | "closed" };
+    }).launchSnapshot?.(profileId);
+    if (snapshot) return snapshot;
+    return this.deps.store.getLaunch(profileId)
+      ? { running: true, state: "running" }
+      : { running: false, state: "closed" };
+  }
+
   private async listProfiles(): Promise<SafeProfile[]> {
     await this.deps.launcher.reconcileOrphans();
     return this.deps.store.listProfiles().map((profile) => {
       const launch = this.deps.store.getLaunch(profile.id);
+      const status = this.launchStatus(profile.id);
       const proxyMode: "direct" | "local-clash" | "node" = !profile.proxy
         ? "direct"
         : profile.proxy.mode === "local-clash"
@@ -559,8 +575,13 @@ export class AgentControlSession {
         tags: profile.tags ?? [],
         proxy: safeProxy,
         proxyMode,
-        running: !!launch,
-        ...(launch ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
+        // A stored launch row is not proof of life; only the launcher's fresh
+        // proof is. Unproven rows report "uncertain" and expose no control port.
+        running: status.running,
+        state: status.state,
+        ...(launch && status.running
+          ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless }
+          : {}),
       };
     });
   }
@@ -713,8 +734,26 @@ export class AgentControlSession {
     return await this.deps.admission.run(
       { kind: "stop", profileIds: [profileId] },
       async () => {
+        const launchRow = this.deps.store.getLaunch(profileId);
+        if (!launchRow) {
+          // The launch row disappeared under us (crash, SIGKILL, reconcile). If
+          // nothing is certified alive, this close is already true: drop the
+          // connection's ownership and succeed instead of failing with
+          // browser_changed on a race the caller cannot observe. A temporary
+          // profile is still deleted, so the caller sees the same result as a
+          // normal close of a temporary profile.
+          const certified = await this.deps.launcher.certifiedActive(profileId).catch(() => false);
+          if (!certified) {
+            this.openedByConnection.delete(profileId);
+            this.openedEndpoints.delete(profileId);
+            this.attachedExisting.delete(profileId);
+            const temporary = this.deps.store.listAgentTemporary().includes(profileId);
+            const deleted = temporary ? await this.deleteClosedProfile(profileId) : false;
+            return { profileId, closed: true as const, deleted };
+          }
+        }
         const expected = expectedEndpoint ?? this.openedEndpoints.get(profileId);
-        if (expected && this.deps.store.getLaunch(profileId)?.ws !== expected) {
+        if (expected && launchRow?.ws !== expected) {
           this.openedByConnection.delete(profileId);
           this.openedEndpoints.delete(profileId);
           throw agentError("browser_changed", "The browser instance changed; the current browser was left open");
