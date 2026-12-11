@@ -48,7 +48,7 @@ import {
 export { isMobileUserAgent } from "./fingerprint.ts";
 import { isMihomoProxy, labelContainsProxySecret, proxyHostPort, proxyIdentityKey } from "./proxy.ts";
 import { flattenProxyChain } from "./mihomo-config.ts";
-import { isMihomoProxyType } from "./mihomo-uri.ts";
+import { isLoopbackServerHost, isMihomoProxyType } from "./mihomo-uri.ts";
 import { resolveRuntimeProxy, shouldRouteNodesViaMihomo } from "./local-network.ts";
 import { startProxyRelayForSpec, type ProxyRelay } from "./proxy-relay.ts";
 import type { SearchProviderBootstrapOptions, SearchProviderSetupResult } from "./search-provider.ts";
@@ -269,6 +269,9 @@ async function probeProxyTcp(host: string, port: number, timeoutMs: number): Pro
     let settled = false;
     let socket: ReturnType<typeof createConnection> | null = null;
     const timer = setTimeout(() => finish("timeout"), timeoutMs);
+    // A best-effort probe must never keep the process alive (tests, CLI exit):
+    // the pending connect and its timer are both unref'd, and destroyed on settle.
+    (timer as unknown as { unref?: () => void }).unref?.();
     const finish = (outcome: ProxyProbeOutcome) => {
       if (settled) return;
       settled = true;
@@ -282,6 +285,7 @@ async function probeProxyTcp(host: string, port: number, timeoutMs: number): Pro
       finish("refused");
       return;
     }
+    (socket as unknown as { unref?: () => void }).unref?.();
     socket.once("connect", () => finish("open"));
     socket.once("timeout", () => finish("timeout"));
     socket.once("error", (error: NodeJS.ErrnoException) => {
@@ -2182,7 +2186,12 @@ export class Launcher {
     // resolver hiccup on a cold or busy node is inconclusive: warn and proceed,
     // because rejecting a working residential proxy is worse than a slow page.
     // Hops probe in parallel so a chain never costs 4s per hop.
-    const probeOutcomes = await Promise.all(proxyProbeHops(profile.proxy).map(async (hop) => ({
+    // Only loopback endpoints are dialled. A remote node's TCP reachability is
+    // not proof of anything (cold DNS, regional firewalls, carrier-grade NAT),
+    // so a strict probe there rejects working proxies; the reported defect —
+    // a local node port that has stopped listening — is exactly loopback.
+    const probeHops = proxyProbeHops(profile.proxy).filter((hop) => isLoopbackServerHost(hop.host));
+    const probeOutcomes = await Promise.all(probeHops.map(async (hop) => ({
       hop,
       outcome: await this.proxyProbeFn(hop.host, Number(hop.port), 4_000).catch((): ProxyProbeOutcome => "unresolved"),
     })));
