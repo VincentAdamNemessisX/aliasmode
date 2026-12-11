@@ -2635,8 +2635,11 @@ function App() {
             <tbody>
               {visibleProfiles.map((p) => {
                 const no = numbering.get(p.id)!;
+                // A launch record this manager cannot certify is neither open nor
+                // closed: no Bring-to-front, and Close only reclaims it.
+                const uncertain = p.state === "uncertain";
                 return (
-                <tr key={p.id} className={`${p.running ? "running" : ""}${selected.has(p.id) ? " selected" : ""}`}>
+                <tr key={p.id} className={`${p.running ? "running" : uncertain ? "uncertain" : ""}${selected.has(p.id) ? " selected" : ""}`}>
                   <td className="chk">
                     <input type="checkbox" aria-label={`Select ${p.name}`} checked={selected.has(p.id)} onChange={() => toggle(p.id)} />
                   </td>
@@ -2655,6 +2658,11 @@ function App() {
                             {browserLabel(p.engine, p.chromiumRuntime)}
                           </span>
                           {p.running && <span className="live"><StatusDot running />running</span>}
+                          {uncertain && (
+                            <span className="live uncertain" title="A launch record exists but AliasMode cannot prove this browser is alive. Close it to reclaim the profile.">
+                              <StatusDot running={false} />unknown
+                            </span>
+                          )}
                         </span>
                         {(p.restartPending || !!p.pendingCookieCount) && (
                           <span className="status">
@@ -2723,24 +2731,24 @@ function App() {
                           aria-label={t("Add cookies to {profile}", { profile: p.name })}
                           onClick={() => openCookie([p])}
                         ><Icon name="cookie" className="sm" /></button>
-                        {p.running ? (
+                        {p.running || uncertain ? (
                           <>
-                            <button
+                            {p.running && (<button
                               className="iconbtn tip"
                               data-tip={t("Bring to front")}
                               aria-label={t("Bring this browser window to the front")}
                               disabled={busy[p.id]}
                               onClick={() => act(p.id, bringToFront)}
-                            ><Icon name="raise" className="sm" /></button>
-                            <button
+                            ><Icon name="raise" className="sm" /></button>)}
+                            {p.running && (<button
                               className="iconbtn tip"
                               data-tip={t("Check fingerprint")}
                               aria-label={t("Open the fingerprint test in {profile}", { profile: p.name })}
                               disabled={busy[p.id]}
                               onClick={() => act(p.id, (id) => checkFingerprint(id, fingerprintPage))}
-                            ><Icon name="fingerprint" className="sm" /></button>
+                            ><Icon name="fingerprint" className="sm" /></button>)}
                             <button className="btn sm solid-danger" aria-label={`Close ${p.name}`} disabled={busy[p.id]} onClick={() => act(p.id, closeProfile)}>
-                              <Icon name="power" className="sm" />{t("Close")}
+                              <Icon name="power" className="sm" />{uncertain ? t("Reclaim") : t("Close")}
                             </button>
                           </>
                         ) : p.mobilePersona ? (

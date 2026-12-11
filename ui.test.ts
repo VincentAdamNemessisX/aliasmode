@@ -246,6 +246,8 @@ test("a launch row no manager can certify is reported as uncertain, not running"
   const [p] = listUiProfiles(s, () => ({ running: false, state: "uncertain" }));
   expect(p!.running).toBe(false);
   expect(p!.state).toBe("uncertain");
+  // No control port is advertised for a browser nobody proved alive.
+  expect(p!.debugPort).toBeUndefined();
   s.close();
 });
 

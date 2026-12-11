@@ -40,6 +40,7 @@ function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
   let browserExecutable = "/fake/firefox.exe";
   let ownerExecutable = "node";
   const navigated: string[][] = [];
+  const logs: string[] = [];
   const killed: number[] = [];
   const fontPacks: FirefoxFontPack[] = [];
   let fontPackFailure: Error | undefined;
@@ -56,7 +57,7 @@ function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
     navigate: async (_endpoint, urls) => { navigated.push([...urls]); }, ensureCookies: async () => ({ injected: false }),
     addNativeSessionCookies: async () => ({ injected: false }),
     labelWindow: async () => { labeled++; },
-    applySession: async () => {}, log: () => {},
+    applySession: async () => {}, log: (message) => logs.push(message),
     ensureFirefoxFontPack: async (packRoot, pack) => {
       fontPacks.push(pack);
       if (fontPackFailure) throw fontPackFailure;
@@ -103,6 +104,8 @@ function fixture(hostPlatform: NodeJS.Platform = "win32", hostArch = "x64") {
       ownerExecutable = owner;
     },
     crashOwner: () => { ownerAlive = false; reachable = false; },
+    killBrowser: () => { browserAlive = false; },
+    logs: () => logs,
     closeNativeWindow: () => { hasPages = false; },
     setSnapshotIncomplete: (value: boolean) => { snapshotIncomplete = value; },
   };
@@ -929,4 +932,37 @@ test("Firefox with authenticated SOCKS5 proxy starts a loopback relay and record
   } finally {
     await f.launcher.stop(f.profile.id);
   }
+});
+
+test("a timed-out owner whose browser still lives falls through to the exact force-kill", async () => {
+  const f = fixture();
+  await f.launcher.start(f.profile.id);
+  // The owner answers the pre-stop probe, then dies mid-close — the reported shape.
+  (f.options.firefoxRuntime as unknown as { close: () => Promise<void> }).close = async () => {
+    f.crashOwner();
+    throw new FirefoxOwnerError("timeout", "Firefox owner operation timed out");
+  };
+
+  expect(await f.launcher.stop(f.profile.id)).toBe(true);
+  const output = f.logs().join("\n");
+  expect(output).toContain("graceful close failed");
+  expect(output).toContain("Firefox owner is gone but browser pid 202 is still alive; forcing exact owners");
+  expect(output).not.toContain("both exited");
+  expect(f.killed).toContain(202);
+  expect(f.store.getLaunch(f.profile.id)).toBeNull();
+});
+
+test("a timed-out owner with a dead browser clears ownership without a force-kill", async () => {
+  const f = fixture();
+  await f.launcher.start(f.profile.id);
+  (f.options.firefoxRuntime as unknown as { close: () => Promise<void> }).close = async () => {
+    f.crashOwner();
+    f.killBrowser();
+    throw new FirefoxOwnerError("timeout", "Firefox owner operation timed out");
+  };
+
+  expect(await f.launcher.stop(f.profile.id)).toBe(true);
+  expect(f.logs().join("\n")).toContain("Firefox owner and browser both exited during close");
+  expect(f.killed).not.toContain(202);
+  expect(f.store.getLaunch(f.profile.id)).toBeNull();
 });

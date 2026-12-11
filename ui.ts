@@ -212,7 +212,9 @@ export function listUiProfiles(
       state: status.state,
       ...(l && launchIdentityChanged(p, l) ? { restartPending: true } : {}),
       ...(pendingCookies.get(p.id) ? { pendingCookieCount: pendingCookies.get(p.id) } : {}),
-      ...(profileEngine(p) === "chromium" ? { debugPort: l?.debugPort } : {}),
+      // Only a certified browser advertises its control port: an uncertain row must
+      // not hand the UI an endpoint it never proved alive.
+      ...(profileEngine(p) === "chromium" && status.running ? { debugPort: l?.debugPort } : {}),
       startedAt: l?.startedAt,
       fpVerdict: p.fpVerdict ?? null,
       fpCapturedAt: p.fpObserved?.capturedAt ?? "",

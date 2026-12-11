@@ -825,6 +825,8 @@ td.col-no .no-text.custom { color: var(--accent-2-ink); }
 .name-cell .n { color: var(--ink); font-weight: 600; font-size: var(--t-base); letter-spacing: -0.01em; overflow: hidden; text-overflow: ellipsis; }
 .name-cell .sub { display: flex; align-items: center; gap: 6px; color: var(--faint); font-size: 11.5px; font-family: var(--mono); letter-spacing: -0.01em; }
 .name-cell .sub .live { display: inline-flex; align-items: center; gap: 4px; color: var(--success-ink); font-family: var(--font); font-weight: 600; }
+/* A launch record that cannot be certified: never green, never "running". */
+.name-cell .sub .live.uncertain { color: var(--faint); font-style: italic; }
 /* States that need a click (restart to apply, cookies at next start) get their own line, so
    they stay readable in every language and never widen the row's actions. */
 .name-cell .status { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
