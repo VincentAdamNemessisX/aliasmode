@@ -240,6 +240,15 @@ test("listUiProfiles reflects running status from the launches table", () => {
   s.close();
 });
 
+test("a launch row no manager can certify is reported as uncertain, not running", () => {
+  const s = store();
+  s.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9412, ws: "ws://x", startedAt: 123 });
+  const [p] = listUiProfiles(s, () => ({ running: false, state: "uncertain" }));
+  expect(p!.running).toBe(false);
+  expect(p!.state).toBe("uncertain");
+  s.close();
+});
+
 test("open/close routes call the launcher", async () => {
   const s = store();
   const calls: string[] = [];
