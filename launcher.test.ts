@@ -8,12 +8,14 @@ import { AutofillBridge } from "./autofill-bridge.ts";
 import { CloudBrowserCoordinator } from "./cloud-browser.ts";
 import { PendingSyncQueue } from "./pending-sync.ts";
 import type { ExitLocation } from "./geoip.ts";
+import type { ProxySpec } from "./types.ts";
 import { autofillExtensionDir } from "./autofill-extension.ts";
 import {
   BrowserLaunchError,
   Launcher as ProductionLauncher,
   buildWindowLabel,
   profileDisplayNo,
+  proxyProbeHops,
   collectLinuxProcessTree,
   createInFlightSnapshotReader,
   createFailureBackoffReader,
@@ -2513,7 +2515,7 @@ test("start() refuses a closed proxy endpoint before spawning a browser", async 
     killPid: async () => {},
     browserClose: async () => false,
     cdpReadyTimeoutMs: 1000,
-    proxyProbe: async () => false,
+    proxyProbe: async () => "refused",
     log: (message) => logs.push(message),
   });
 
@@ -2525,6 +2527,81 @@ test("start() refuses a closed proxy endpoint before spawning a browser", async 
   const endpointLines = logs.filter((line) => line.includes("not accepting connections ("));
   expect(endpointLines).toHaveLength(1);
   expect(endpointLines[0]).toContain("1.2.3.4:8080");
+  // Every refusal, not just server errors, leaves one countable line.
+  expect(logs.some((line) => line.startsWith("launch_failed stage=launch:preflight:proxy_unreachable"))).toBe(true);
+  store.close();
+});
+
+test("a slow proxy handshake is inconclusive: warn, then open", async () => {
+  const store = seeded();
+  const f = fleet();
+  let spawned = 0;
+  const logs: string[] = [];
+  const launcher = new Launcher({
+    store,
+    binaryPath: "/fake/cloak",
+    dataRoot: testDataRoot(store),
+    portProbe: () => true,
+    spawn: (bin, args) => { spawned++; return f.spawn(bin, args); },
+    fetch: f.fetchFn,
+    ensureCookies: async () => ({ injected: false }),
+    navigate: async () => {},
+    labelWindow: async () => {},
+    killPid: async () => {},
+    browserClose: async () => false,
+    cdpReadyTimeoutMs: 1000,
+    proxyProbe: async () => "timeout",
+    log: (message) => logs.push(message),
+  });
+
+  await launcher.start("k1d0cd11");
+  expect(spawned).toBe(1);
+  expect(logs.some((line) => line.includes("proxy probe inconclusive") && line.includes("1.2.3.4:8080"))).toBe(true);
+  await launcher.stop("k1d0cd11");
+  store.close();
+});
+
+test("only plain TCP hops are probed; local-clash and Mihomo hops are skipped", () => {
+  const plain = { type: "http" as const, host: "10.0.0.1", port: "8080", user: "", pass: "" };
+  const transit = { type: "socks5" as const, host: "127.0.0.1", port: "1080", user: "", pass: "" };
+  const hops = proxyProbeHops({
+    ...plain,
+    preProxy: { ...transit, preProxy: { ...transit, mode: "local-clash" as const } },
+  });
+  expect(hops.map((hop) => `${hop.host}:${hop.port}`)).toEqual(["10.0.0.1:8080", "127.0.0.1:1080"]);
+  expect(proxyProbeHops({ ...plain, uri: "vless://abc@example:443", type: "vless" as ProxySpec["type"] })).toEqual([]);
+  expect(proxyProbeHops({ ...plain, mode: "local-clash" as const })).toEqual([]);
+  expect(proxyProbeHops(null)).toEqual([]);
+});
+
+test("launch proof expires: a started browser reads uncertain after the TTL", async () => {
+  const store = seeded();
+  const f = fleet();
+  const launcher = new Launcher({
+    store,
+    binaryPath: "/fake/cloak",
+    dataRoot: testDataRoot(store),
+    portProbe: () => true,
+    spawn: (bin, args) => f.spawn(bin, args),
+    fetch: f.fetchFn,
+    ensureCookies: async () => ({ injected: false }),
+    navigate: async () => {},
+    labelWindow: async () => {},
+    killPid: async () => {},
+    browserClose: async () => false,
+    cdpReadyTimeoutMs: 1000,
+    proxyProbe: async () => "open",
+    launchProofTtlMs: 10,
+  });
+
+  await launcher.start("k1d0cd11");
+  expect(launcher.launchSnapshot("k1d0cd11")).toEqual({ running: true, state: "running" });
+  await Bun.sleep(40);
+  expect(launcher.launchSnapshot("k1d0cd11")).toEqual({ running: false, state: "uncertain" });
+  // This fixture cannot confirm teardown: the row stays and must still read
+  // uncertain, never "running", once the proof is stale.
+  await launcher.stop("k1d0cd11");
+  expect(launcher.launchSnapshot("k1d0cd11")).toEqual({ running: false, state: "uncertain" });
   store.close();
 });
 
@@ -4909,7 +4986,7 @@ test("start() labels the window with '<name> · #<serial> — '", async () => {
     browserClose: async () => false,
     cdpReadyTimeoutMs: 1000,
     // SAMPLE's saved proxy is intentionally unreachable; this test is about the window label.
-    proxyProbe: async () => true,
+    proxyProbe: async () => "open",
   });
   await launcher.start("k1d0cd11");
   const serial = store.getSerial("k1d0cd11");

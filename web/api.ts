@@ -69,6 +69,12 @@ export interface UiProfile {
   /** Operator-chosen "custom NO."; "" when the serial is used instead. */
   customNo?: string;
   running: boolean;
+  /**
+   * Certified lifecycle state (Local mode). `uncertain` means a launch record
+   * exists but the manager cannot prove the browser is alive: it must not be
+   * offered as open or closed, and is not counted as running.
+   */
+  state?: "running" | "uncertain" | "closed";
   /** The open browser runs with an older proxy or fingerprint than the saved one. */
   restartPending?: boolean;
   /** Local mode: cookies added while closed; the next start sets them. */

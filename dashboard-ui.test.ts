@@ -348,7 +348,7 @@ test("running profile rows expose Bring to front in Local and Cloud mode", () =>
   expect(app).toContain('onClick={() => act(p.id, bringToFront)}');
   // The running-row branch must stay mode-agnostic: raising a window is a local
   // action on a browser this machine already opened, in Cloud mode too.
-  const runningBranch = app.slice(app.indexOf("{p.running ? ("), app.indexOf(") : p.mobilePersona ? ("));
+  const runningBranch = app.slice(app.indexOf("{p.running || uncertain ? ("), app.indexOf(") : p.mobilePersona ? ("));
   expect(runningBranch).toContain("Bring to front");
   expect(runningBranch).not.toContain("isCloudMode");
 });
@@ -359,9 +359,9 @@ test("every editable row and the selection bar can add cookies; closed profiles 
   expect(app).toContain("onClick={() => openCookie([p])}");
   expect(app).toContain("onClick={() => openCookie(profiles.filter((profile) => selected.has(profile.id)))}");
   // The row button is not limited to running browsers.
-  const runningBranch = app.slice(app.indexOf("{p.running ? ("), app.indexOf(") : p.mobilePersona ? ("));
+  const runningBranch = app.slice(app.indexOf("{p.running || uncertain ? ("), app.indexOf(") : p.mobilePersona ? ("));
   expect(runningBranch).not.toContain("openCookie");
-  expect(app.indexOf("onClick={() => openCookie([p])}")).toBeLessThan(app.indexOf("{p.running ? ("));
+  expect(app.indexOf("onClick={() => openCookie([p])}")).toBeLessThan(app.indexOf("{p.running || uncertain ? ("));
 
   expect(app).toContain('aria-labelledby="add-cookie-title"');
   expect(app).toContain('<span>{t("Paste cookies (JSON export or cookies.txt)")}</span>');
@@ -1074,4 +1074,14 @@ test("Agent page sits under All profiles, takes selected profiles, and tops up t
   expect(agent).toContain('t("Ask the workspace owner to add funds.")');
   expect(agent).toContain('conversation.pauseReason === "credits"');
   expect(agent).toContain('t("Page content the agent reads is sent to the model you choose.")');
+});
+
+test("an uncertifiable launch row is never offered as open", () => {
+  expect(app).toContain('const uncertain = p.state === "uncertain"');
+  expect(app).toContain("{uncertain && (");
+  expect(app).toContain("{p.running || uncertain ? (");
+  expect(app).toContain('{uncertain ? t("Reclaim") : t("Close")}');
+  // Bring-to-front and fingerprint stay on a certified browser only.
+  const branch = app.slice(app.indexOf("{p.running || uncertain ? ("), app.indexOf(") : p.mobilePersona ? ("));
+  expect(branch).toContain("{p.running && (");
 });

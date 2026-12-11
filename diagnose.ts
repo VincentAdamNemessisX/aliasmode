@@ -358,7 +358,13 @@ export async function fingerprintProbe(): Promise<FingerprintSample> {
     comp.connect(ac.destination);
     osc.start(0);
     const buf: AudioBuffer = await ac.startRendering();
-    const data = buf.getChannelData(0).slice(0, 1000);
+    // Firefox runs this probe in a privileged compartment: reading a typed array
+    // straight out of the buffer is refused ("TypedArray data over Xrays…"), so
+    // copy through the API meant for crossing that boundary. Canvas already
+    // worked; without this, audio alone stayed unavailable.
+    const data = new Float32Array(1000);
+    if (typeof buf.copyFromChannel === "function") buf.copyFromChannel(data, 0);
+    else data.set(buf.getChannelData(0).subarray(0, 1000));
     let sum = 0;
     for (const x of data) sum += Math.abs(x);
     out.audioHash = await sha(String(sum));

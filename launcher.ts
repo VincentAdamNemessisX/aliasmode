@@ -262,36 +262,47 @@ function binaryKind(profile: Profile): BinaryKind {
  * profile. A closed listener is unambiguous; a slow handshake is not, so the
  * probe never waits longer than its budget and never retries.
  */
-async function probeProxyTcp(host: string, port: number, timeoutMs: number): Promise<boolean> {
-  return await new Promise<boolean>((resolveOk) => {
+export type ProxyProbeOutcome = "open" | "refused" | "timeout" | "unresolved";
+
+async function probeProxyTcp(host: string, port: number, timeoutMs: number): Promise<ProxyProbeOutcome> {
+  return await new Promise<ProxyProbeOutcome>((resolveOk) => {
     let settled = false;
     let socket: ReturnType<typeof createConnection> | null = null;
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    const finish = (ok: boolean) => {
+    const timer = setTimeout(() => finish("timeout"), timeoutMs);
+    const finish = (outcome: ProxyProbeOutcome) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       try { socket?.destroy(); } catch { /* already gone */ }
-      resolveOk(ok);
+      resolveOk(outcome);
     };
     try {
       socket = createConnection({ host, port });
     } catch {
-      finish(false);
+      finish("refused");
       return;
     }
-    socket.once("connect", () => finish(true));
-    socket.once("timeout", () => finish(false));
-    socket.once("error", () => finish(false));
+    socket.once("connect", () => finish("open"));
+    socket.once("timeout", () => finish("timeout"));
+    socket.once("error", (error: NodeJS.ErrnoException) => {
+      // Only a definite refusal is proof of a closed endpoint. A timeout or a
+      // resolver hiccup on a busy residential node must never reject a launch:
+      // the browser may still reach it on a warm path.
+      finish(error.code === "ECONNREFUSED" || error.code === "ENETUNREACH" || error.code === "EHOSTUNREACH"
+        ? "refused"
+        : "unresolved");
+    });
     socket.setTimeout(timeoutMs);
   });
 }
 
 /** The TCP hops a launch would actually dial, minus endpoints resolved elsewhere. */
-function proxyProbeHops(proxy: ProxySpec | null | undefined): ProxySpec[] {
+export function proxyProbeHops(proxy: ProxySpec | null | undefined): ProxySpec[] {
   const hops: ProxySpec[] = [];
   for (let hop = proxy; hop; hop = hop.preProxy) {
-    if (hop.mode === "local-clash" || isMihomoProxy(hop)) continue;
+    // A plain hop in a chain is still dialed by the browser; only the kernel
+    // protocols and local-clash resolution are somebody else's endpoint.
+    if (hop.mode === "local-clash" || isMihomoProxyType(hop.type) || !!hop.mihomo) continue;
     const port = Number(hop.port);
     if (!hop.host.trim() || !Number.isInteger(port) || port <= 0 || port > 65535) continue;
     hops.push(hop);
@@ -711,8 +722,10 @@ export interface LauncherOptions {
   portRange?: { start: number; end: number };
   /** Injectable port-bind probe for tests. Defaults to the real bind probe. */
   portProbe?: (port: number) => boolean;
-  /** Injectable proxy TCP probe for tests. Defaults to a 1.5s loopback connect. */
-  proxyProbe?: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+  /** Injectable proxy TCP probe for tests. Defaults to a bounded loopback connect. */
+  proxyProbe?: (host: string, port: number, timeoutMs: number) => Promise<ProxyProbeOutcome>;
+  /** Proof lifetime for roster status. Defaults to 8s; tests shorten it. */
+  launchProofTtlMs?: number;
   /** Ephemeral chrome flags forwarded onto every launch (e.g. ownership marker). */
   baseArgs?: string[];
   /**
@@ -1093,7 +1106,7 @@ export class Launcher {
   private headless: boolean;
   private portRange: { start: number; end: number };
   private portProbeFn?: (port: number) => boolean;
-  private proxyProbeFn: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+  private proxyProbeFn: (host: string, port: number, timeoutMs: number) => Promise<ProxyProbeOutcome>;
   private baseArgs: string[];
   private windowWidthScale: number;
   private windowHeightScale: number;
@@ -1160,6 +1173,7 @@ export class Launcher {
    */
   private launchProof = new Map<string, { state: "running" | "uncertain"; generation: string; at: number }>();
   private static readonly LAUNCH_PROOF_TTL_MS = 8_000;
+  private launchProofTtlMs: number;
   /** Ports currently handed out, so the allocator never reuses a live one. */
   private liveReserved = new Set<number>();
   /**
@@ -1217,6 +1231,7 @@ export class Launcher {
     this.portRange = opts.portRange ?? { start: 9333, end: 9999 };
     this.portProbeFn = opts.portProbe;
     this.proxyProbeFn = opts.proxyProbe ?? probeProxyTcp;
+    this.launchProofTtlMs = opts.launchProofTtlMs ?? Launcher.LAUNCH_PROOF_TTL_MS;
     this.baseArgs = opts.baseArgs ?? [];
     // Clamp to a sane range so a stray config can't produce a 0-size or oversized window.
     this.windowWidthScale = Math.min(1.0, Math.max(0.2, opts.windowWidthScale ?? DEFAULT_WINDOW_WIDTH_SCALE));
@@ -2111,14 +2126,18 @@ export class Launcher {
         return await this.doStart(profileId, launchArgs, opts);
       })
       .catch((error) => {
+        // One machine-readable line per refusal, emitted before any branch can
+        // return, so provider failures (proxy_unreachable, stored_identity, …)
+        // are countable too — not just the server-error path.
+        const stage = error instanceof BrowserLaunchError
+          ? `launch:${error.failure}${error.preflightReason ? `:${error.preflightReason}` : ""}`
+          : "preflight";
+        this.log(`launch_failed stage=${stage} detail=${error instanceof Error ? error.message : String(error)}`);
         if (error instanceof BrowserLaunchError || error instanceof SessionRestoreError) {
           if (error instanceof BrowserLaunchError && error.guidance) this.log(`start ${profileId} rejected: ${error.guidance}`);
           throw error;
         }
         this.log(`start ${profileId} rejected before launch: ${error instanceof Error ? error.message : String(error)}`);
-        // One machine-readable line per refusal so an operator (or the auditor's
-        // log query) can count launch failures without parsing prose.
-        this.log(`launch_failed profile=${profileId} stage=preflight detail=${error instanceof Error ? error.message : String(error)}`);
         // The message stays in the log; the user sees which kind of refusal it was.
         const normalized = new BrowserLaunchError("preflight", error instanceof LaunchRefusal
           ? error.reason
@@ -2157,13 +2176,23 @@ export class Launcher {
     if (profile.proxyError) {
       throw new BrowserLaunchError("preflight", "proxy_invalid");
     }
-    // Refuse a profile whose saved proxy endpoint is already closed instead of
-    // opening a browser that can only render "connection refused". A closed
-    // listener is proof; the probe is one bounded connect and never retries.
-    for (const hop of proxyProbeHops(profile.proxy)) {
-      if (!await this.proxyProbeFn(hop.host, Number(hop.port), 1500)) {
+    // Refuse a profile whose saved proxy endpoint is DEFINITELY closed instead of
+    // opening a browser that can only render "connection refused". Only a
+    // refusal (ECONNREFUSED/ENETUNREACH/EHOSTUNREACH) is proof. A timeout or a
+    // resolver hiccup on a cold or busy node is inconclusive: warn and proceed,
+    // because rejecting a working residential proxy is worse than a slow page.
+    // Hops probe in parallel so a chain never costs 4s per hop.
+    const probeOutcomes = await Promise.all(proxyProbeHops(profile.proxy).map(async (hop) => ({
+      hop,
+      outcome: await this.proxyProbeFn(hop.host, Number(hop.port), 4_000).catch((): ProxyProbeOutcome => "unresolved"),
+    })));
+    for (const { hop, outcome } of probeOutcomes) {
+      if (outcome === "refused") {
         this.log(`${profileId}: proxy endpoint is not accepting connections (${proxyHostPort(hop)})`);
         throw new BrowserLaunchError("preflight", "proxy_unreachable");
+      }
+      if (outcome !== "open") {
+        this.log(`${profileId}: proxy probe inconclusive for ${proxyHostPort(hop)} (${outcome}); opening anyway`);
       }
     }
     // Pages measure the screen divided by the scale they draw at. With this computer's scale on every
@@ -3882,15 +3911,21 @@ export class Launcher {
         } catch (err) {
           this.log(`stop ${profileId}: graceful close failed (${err}); forcing`);
           // A Firefox owner that timed out may have already exited. Its RPC can
-          // never answer again, so leaving the row for the next probe leaves a
-          // profile that reads "open" forever. Once the owner PID is provably
-          // gone, clear ownership (and the relay) right here.
+          // never answer again, so the row would read "open" forever. The owner
+          // is NOT the browser, though: only when BOTH the owner and the browser
+          // are provably gone may ownership (and the relay) be cleared here.
+          // A live browser falls through to the exact force-kill below.
           if (launch.engine === "firefox" && launch.firefoxOwner) {
             let ownerAlive = true;
+            let browserAlive = true;
             try { ownerAlive = this.isPidAliveFn(launch.firefoxOwner.pid); } catch { ownerAlive = true; }
-            if (!ownerAlive && this.forgetLaunch(profileId, launch)) {
-              this.log(`stop ${profileId}: Firefox owner exited during close; ownership and relay cleared`);
+            try { browserAlive = launch.pid > 0 ? this.isPidAliveFn(launch.pid) : false; } catch { browserAlive = true; }
+            if (!ownerAlive && !browserAlive && this.forgetLaunch(profileId, launch)) {
+              this.log(`stop ${profileId}: Firefox owner and browser both exited during close; ownership and relay cleared`);
               return true;
+            }
+            if (!ownerAlive && browserAlive) {
+              this.log(`stop ${profileId}: Firefox owner is gone but browser pid ${launch.pid} is still alive; forcing exact owners`);
             }
           }
         }
@@ -4284,7 +4319,7 @@ export class Launcher {
     const proof = this.launchProof.get(profileId);
     if (!proof
       || proof.generation !== `${launch.debugPort}:${launch.startedAt}`
-      || Date.now() - proof.at > Launcher.LAUNCH_PROOF_TTL_MS) {
+      || Date.now() - proof.at > this.launchProofTtlMs) {
       return { running: false, state: "uncertain" };
     }
     return proof.state === "running"
