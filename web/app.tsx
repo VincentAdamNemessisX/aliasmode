@@ -4594,8 +4594,8 @@ function App() {
                           </span>
                           {p.running && <span className="live"><StatusDot running />running</span>}
                           {uncertain && (
-                            <span className="live uncertain" title="A launch record exists but AliasMode cannot prove this browser is alive. Close it to reclaim the profile.">
-                              <StatusDot running={false} />unknown
+                            <span className="live uncertain" title={t("A launch record exists but AliasMode cannot prove this browser is alive. Close it to reclaim the profile.")}>
+                              <StatusDot running={false} />{t("unknown")}
                             </span>
                           )}
                           {p.lockedBy && (

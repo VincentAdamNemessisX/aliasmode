@@ -858,5 +858,9 @@
   "Unsupported": "Не поддерживается",
   "{type} requires selecting a saved node from the Node Pool or importing Clash YAML first.": "Для протокола {type} сначала выберите сохранённый узел из пула узлов или импортируйте Clash YAML.",
   "Proxy host is required": "Необходимо указать адрес прокси",
-  "Paste vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://, or anytls://": "Вставьте vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg:// или anytls://"
+  "Paste vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://, or anytls://": "Вставьте vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg:// или anytls://",
+  "Reclaim": "Вернуть",
+  "unknown": "неизвестно",
+  "A launch record exists but AliasMode cannot prove this browser is alive. Close it to reclaim the profile.": "Есть запись о запуске, но AliasMode не может подтвердить, что браузер жив. Закройте его, чтобы вернуть профиль.",
+  "…": "…"
 }

@@ -1970,8 +1970,23 @@ export class AgentControlSession {
       { kind: "stop", profileIds: [profileId] },
       async () => {
         assertProtectedCloseAllowed();
+        const launchRow = this.deps.store.getLaunch(profileId);
+        if (!this.deps.cloudBrowser && !this.deps.remote && !launchRow) {
+          // The launch row disappeared under us (crash, SIGKILL, reconcile). If
+          // nothing is certified alive, this close is already true: drop the
+          // connection's ownership and succeed instead of failing with
+          // browser_changed on a race the caller cannot observe.
+          const certified = await this.deps.launcher.certifiedActive(profileId).catch(() => false);
+          if (!certified) {
+            this.stopCdpProxy(profileId);
+            this.openedByConnection.delete(profileId);
+            this.openedEndpoints.delete(profileId);
+            this.attachedExisting.delete(profileId);
+            return { profileId, closed: true as const, deleted: false };
+          }
+        }
         const expected = expectedEndpoint ?? this.openedEndpoints.get(profileId);
-        if (expected && this.deps.store.getLaunch(profileId)?.ws !== expected) {
+        if (expected && launchRow?.ws !== expected) {
           this.openedByConnection.delete(profileId);
           this.openedEndpoints.delete(profileId);
           throw agentError("browser_changed", "The browser instance changed; the current browser was left open");

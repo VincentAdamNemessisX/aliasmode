@@ -91,3 +91,49 @@ test("detectLanguage matches the system language exactly, then by primary tag", 
   expect(detectLanguage(["fr-FR", "de"], known)).toBeNull();
   expect(detectLanguage([], known)).toBeNull();
 });
+
+// Source strings that predate this gate and are still English in zh-CN. The
+// list may only shrink: a new t("…") call must ship a translation. (ru-RU is a
+// partial translation across the whole dashboard, so only new keys are required
+// there; the global backlog is tracked separately.)
+const KNOWN_UNTRANSLATED_ZH = new Set([
+  "AliasMode Chromium 155",
+  "CPU",
+  "CloakBrowser 146",
+  "Effective access: {permission}",
+  "Folder access includes all subfolders. The strongest grant applies.",
+  "Folder path",
+  "Inherited access follows the new parent folder.",
+  "Inherited: {permission}",
+  "Invite members in Settings → Team to share access.",
+  "Manage access for {profile}",
+  "Move {folder}",
+  "Owners and admins have access to all folders and profiles.",
+  "Parent folder",
+  "Profile access shares only this profile and follows it when moved.",
+  "Top level",
+  "Version {version} is ready. Active browsers will be saved and closed.",
+  "{downloaded} MB",
+]);
+
+test("every t() key used in the web source is translated (or in the frozen backlog)", async () => {
+  const files = await Array.fromAsync(new Bun.Glob("*.{ts,tsx}").scan(new URL(".", import.meta.url).pathname));
+  const sources = await Promise.all(files.map((file) => Bun.file(new URL(`./${file}`, import.meta.url)).text()));
+  const keys = new Set<string>();
+  for (const src of sources) {
+    for (const match of src.matchAll(/(?<![\w.])t\(\s*"((?:[^"\\\n]|\\.)*)"/g)) keys.add(match[1]!);
+  }
+  expect(keys.size).toBeGreaterThan(500);
+  expect([...keys].filter((key) => !(key in tables["zh-CN"]) && !KNOWN_UNTRANSLATED_ZH.has(key))).toEqual([]);
+  // The backlog cannot rot: nothing in it may already be translated.
+  expect([...KNOWN_UNTRANSLATED_ZH].filter((key) => key in tables["zh-CN"])).toEqual([]);
+  // Keys added with the uncertain launch state must exist in every locale.
+  for (const key of [
+    "Reclaim",
+    "unknown",
+    "A launch record exists but AliasMode cannot prove this browser is alive. Close it to reclaim the profile.",
+  ]) {
+    expect(tables["zh-CN"][key]).toBeTruthy();
+    expect(tables["ru-RU"][key]).toBeTruthy();
+  }
+});

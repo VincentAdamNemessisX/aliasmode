@@ -1249,5 +1249,9 @@
   "Unverified": "未校验",
   "External": "外部内核",
   "{type} requires selecting a saved node from the Node Pool or importing Clash YAML first.": "{type} 协议需先从节点池选择已保存节点，或先导入 Clash YAML。",
-  "Proxy host is required": "请填写代理主机地址"
+  "Proxy host is required": "请填写代理主机地址",
+  "Reclaim": "收回",
+  "unknown": "未知",
+  "A launch record exists but AliasMode cannot prove this browser is alive. Close it to reclaim the profile.": "存在启动记录，但 AliasMode 无法确认此浏览器仍在运行。关闭它以收回该配置。",
+  "…": "…"
 }
