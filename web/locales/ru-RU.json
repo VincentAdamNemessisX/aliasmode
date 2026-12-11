@@ -366,5 +366,9 @@
   "VPN": "VPN",
   "Proxy IP": "Прокси IP",
   "Tor": "Tor",
-  "Exit IP": "Выходной IP"
+  "Exit IP": "Выходной IP",
+  "Reclaim": "Вернуть",
+  "unknown": "неизвестно",
+  "A launch record exists but AliasMode cannot prove this browser is alive. Close it to reclaim the profile.": "Есть запись о запуске, но AliasMode не может подтвердить, что браузер жив. Закройте его, чтобы вернуть профиль.",
+  "…": "…"
 }

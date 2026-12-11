@@ -2434,7 +2434,10 @@ test("start() refuses a closed proxy endpoint before spawning a browser", async 
   expect(endpointLines).toHaveLength(1);
   expect(endpointLines[0]).toContain("1.2.3.4:8080");
   // Every refusal, not just server errors, leaves one countable line.
-  expect(logs.some((line) => line.startsWith("launch_failed stage=launch:preflight:proxy_unreachable"))).toBe(true);
+  expect(logs.some((line) => /^launch_failed profile=[a-f0-9]{8} stage=launch:preflight:proxy_unreachable/.test(line))).toBe(true);
+  // Attribution via a short hash: the line itself never carries the profile id.
+  const launchFailed = logs.find((line) => line.startsWith("launch_failed"))!;
+  expect(launchFailed).not.toContain("k1d0cd11");
   store.close();
 });
 

@@ -2128,7 +2128,7 @@ export class Launcher {
         const stage = error instanceof BrowserLaunchError
           ? `launch:${error.failure}${error.preflightReason ? `:${error.preflightReason}` : ""}`
           : "preflight";
-        this.log(`launch_failed stage=${stage} detail=${error instanceof Error ? error.message : String(error)}`);
+        this.log(`launch_failed profile=${createHash("sha256").update(profileId).digest("hex").slice(0, 8)} stage=${stage} detail=${error instanceof Error ? error.message : String(error)}`);
         if (error instanceof BrowserLaunchError || error instanceof SessionRestoreError) {
           if (error instanceof BrowserLaunchError && error.guidance) this.log(`start ${profileId} rejected: ${error.guidance}`);
           throw error;

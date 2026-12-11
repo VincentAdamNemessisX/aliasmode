@@ -500,5 +500,9 @@
   "AliasMode Chromium 155": "AliasMode Chromium 155",
   "Scripts, runs, and logs stay locally on this computer.": "脚本、运行记录与日志均仅保存在本机。",
   "{count} profiles could not be restored. They remain selected. Close open profiles before retrying.": "{count} 个环境无法还原，已保持选中状态。请先关闭打开的环境后重试。",
-  "{count} profiles could not be deleted. They remain selected. Close open profiles before retrying.": "{count} 个环境无法永久删除，已保持选中状态。请先关闭打开的环境后重试。"
+  "{count} profiles could not be deleted. They remain selected. Close open profiles before retrying.": "{count} 个环境无法永久删除，已保持选中状态。请先关闭打开的环境后重试。",
+  "Reclaim": "收回",
+  "unknown": "未知",
+  "A launch record exists but AliasMode cannot prove this browser is alive. Close it to reclaim the profile.": "存在启动记录，但 AliasMode 无法确认此浏览器仍在运行。关闭它以收回该配置。",
+  "…": "…"
 }

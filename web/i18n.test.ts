@@ -89,3 +89,23 @@ test("detectLanguage matches the system language exactly, then by primary tag", 
   expect(detectLanguage(["fr-FR", "de"], known)).toBeNull();
   expect(detectLanguage([], known)).toBeNull();
 });
+
+test("every t() key used in the web source is translated", async () => {
+  const files = await Array.fromAsync(new Bun.Glob("*.{ts,tsx}").scan(new URL(".", import.meta.url).pathname));
+  const sources = await Promise.all(files.map((file) => Bun.file(new URL(`./${file}`, import.meta.url)).text()));
+  const keys = new Set<string>();
+  for (const src of sources) {
+    for (const match of src.matchAll(/(?<![\w.])t\(\s*"((?:[^"\\\n]|\\.)*)"/g)) keys.add(match[1]!);
+  }
+  expect(keys.size).toBeGreaterThan(400);
+  expect([...keys].filter((key) => !(key in tables["zh-CN"]))).toEqual([]);
+  // Keys added with the uncertain launch state must exist in every locale.
+  for (const key of [
+    "Reclaim",
+    "unknown",
+    "A launch record exists but AliasMode cannot prove this browser is alive. Close it to reclaim the profile.",
+  ]) {
+    expect(tables["zh-CN"][key]).toBeTruthy();
+    expect(tables["ru-RU"][key]).toBeTruthy();
+  }
+});
