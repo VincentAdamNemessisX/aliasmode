@@ -31,6 +31,7 @@ import {
 } from "node:fs";
 import { lstat, readdir, rm } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
+import { createConnection } from "node:net";
 import { dlopen, ptr } from "bun:ffi";
 import type { CookieRecord, LaunchInfo, LaunchPersona, Profile, ProxySpec } from "./types.ts";
 import { cookiesForEngine } from "./parse.ts";
@@ -45,7 +46,7 @@ import {
   platformFromUA, proxyServerFlag,
 } from "./fingerprint.ts";
 export { isMobileUserAgent } from "./fingerprint.ts";
-import { isMihomoProxy, labelContainsProxySecret, proxyIdentityKey } from "./proxy.ts";
+import { isMihomoProxy, labelContainsProxySecret, proxyHostPort, proxyIdentityKey } from "./proxy.ts";
 import { flattenProxyChain } from "./mihomo-config.ts";
 import { isMihomoProxyType } from "./mihomo-uri.ts";
 import { resolveRuntimeProxy, shouldRouteNodesViaMihomo } from "./local-network.ts";
@@ -253,6 +254,51 @@ function binaryKind(profile: Profile): BinaryKind {
   return profile.engine === "firefox" ? "firefox" : profile.chromiumRuntime ?? "chromium";
 }
 
+/**
+ * One bounded TCP connect, used only to refuse a launch whose proxy endpoint is
+ * closed. A saved proxy can point at a node that has since stopped (the reported
+ * `127.0.0.1:28888` case): without this check the browser still starts, and every
+ * request in it fails with "connection refused" while the UI shows a healthy
+ * profile. A closed listener is unambiguous; a slow handshake is not, so the
+ * probe never waits longer than its budget and never retries.
+ */
+async function probeProxyTcp(host: string, port: number, timeoutMs: number): Promise<boolean> {
+  return await new Promise<boolean>((resolveOk) => {
+    let settled = false;
+    let socket: ReturnType<typeof createConnection> | null = null;
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket?.destroy(); } catch { /* already gone */ }
+      resolveOk(ok);
+    };
+    try {
+      socket = createConnection({ host, port });
+    } catch {
+      finish(false);
+      return;
+    }
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+    socket.setTimeout(timeoutMs);
+  });
+}
+
+/** The TCP hops a launch would actually dial, minus endpoints resolved elsewhere. */
+function proxyProbeHops(proxy: ProxySpec | null | undefined): ProxySpec[] {
+  const hops: ProxySpec[] = [];
+  for (let hop = proxy; hop; hop = hop.preProxy) {
+    if (hop.mode === "local-clash" || isMihomoProxy(hop)) continue;
+    const port = Number(hop.port);
+    if (!hop.host.trim() || !Number.isInteger(port) || port <= 0 || port > 65535) continue;
+    hops.push(hop);
+  }
+  return hops;
+}
+
 export type BrowserLaunchFailure =
   | "preflight"
   | "mode_conflict"
@@ -266,6 +312,7 @@ const PREFLIGHT_GUIDANCE = {
   chromium_setup: "Chrome runtime approval is missing or invalid. Run bun cli.ts setup, then restart AliasMode.",
   firefox_setup: "Firefox runtime approval is missing or invalid. Run bun cli.ts setup, then restart AliasMode.",
   proxy_invalid: "Saved proxy settings are invalid. Edit or clear this profile's proxy.",
+  proxy_unreachable: "This profile's proxy is not accepting connections. Start the proxy app or choose a working node, then open the profile again.",
   proxy_https_auth: "Authenticated HTTPS proxies are unsupported. Use HTTP or SOCKS5.",
   persona_mobile: "This profile has a mobile user agent. Use a desktop browser profile.",
   persona_unsupported: "This profile's user agent has no recognized desktop platform. Check its saved browser identity.",
@@ -664,6 +711,8 @@ export interface LauncherOptions {
   portRange?: { start: number; end: number };
   /** Injectable port-bind probe for tests. Defaults to the real bind probe. */
   portProbe?: (port: number) => boolean;
+  /** Injectable proxy TCP probe for tests. Defaults to a 1.5s loopback connect. */
+  proxyProbe?: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
   /** Ephemeral chrome flags forwarded onto every launch (e.g. ownership marker). */
   baseArgs?: string[];
   /**
@@ -1044,6 +1093,7 @@ export class Launcher {
   private headless: boolean;
   private portRange: { start: number; end: number };
   private portProbeFn?: (port: number) => boolean;
+  private proxyProbeFn: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
   private baseArgs: string[];
   private windowWidthScale: number;
   private windowHeightScale: number;
@@ -1102,6 +1152,14 @@ export class Launcher {
   /** Launch generation (port:startedAt) whose identity this process proved; see certifiedActive. */
   private provenGenerations = new Map<string, { generation: string; staleLogged: boolean }>();
   private certificationsInFlight = new Map<string, Promise<boolean>>();
+  /**
+   * Freshness-stamped proof for list APIs. A `launches` row proves only that this
+   * manager once started something; it survives a crash, a quarantine, or a
+   * dead owner. Only a reconcile/certify pass inside the TTL may report
+   * `running`; anything else is `uncertain` and must not offer a Close button.
+   */
+  private launchProof = new Map<string, { state: "running" | "uncertain"; generation: string; at: number }>();
+  private static readonly LAUNCH_PROOF_TTL_MS = 8_000;
   /** Ports currently handed out, so the allocator never reuses a live one. */
   private liveReserved = new Set<number>();
   /**
@@ -1158,6 +1216,7 @@ export class Launcher {
     this.headless = opts.headless ?? false;
     this.portRange = opts.portRange ?? { start: 9333, end: 9999 };
     this.portProbeFn = opts.portProbe;
+    this.proxyProbeFn = opts.proxyProbe ?? probeProxyTcp;
     this.baseArgs = opts.baseArgs ?? [];
     // Clamp to a sane range so a stray config can't produce a 0-size or oversized window.
     this.windowWidthScale = Math.min(1.0, Math.max(0.2, opts.windowWidthScale ?? DEFAULT_WINDOW_WIDTH_SCALE));
@@ -1885,6 +1944,10 @@ export class Launcher {
     if (generation && this.provenGenerations.get(profileId)?.generation !== generation) {
       this.provenGenerations.set(profileId, { generation, staleLogged: false });
     }
+    // A certified identity is the strongest liveness proof this manager has;
+    // every success path (fresh start, adopted survivor, verified external)
+    // stamps the roster proof here so list endpoints stop inferring from rows.
+    if (generation) this.recordLaunchProof(profileId, "running");
   }
 
   private isIdentityCertified(profileId: string): boolean {
@@ -2053,6 +2116,9 @@ export class Launcher {
           throw error;
         }
         this.log(`start ${profileId} rejected before launch: ${error instanceof Error ? error.message : String(error)}`);
+        // One machine-readable line per refusal so an operator (or the auditor's
+        // log query) can count launch failures without parsing prose.
+        this.log(`launch_failed profile=${profileId} stage=preflight detail=${error instanceof Error ? error.message : String(error)}`);
         // The message stays in the log; the user sees which kind of refusal it was.
         const normalized = new BrowserLaunchError("preflight", error instanceof LaunchRefusal
           ? error.reason
@@ -2090,6 +2156,15 @@ export class Launcher {
     if (!profile) throw new LaunchRefusal("profile_missing", `Unknown profile: ${profileId}`);
     if (profile.proxyError) {
       throw new BrowserLaunchError("preflight", "proxy_invalid");
+    }
+    // Refuse a profile whose saved proxy endpoint is already closed instead of
+    // opening a browser that can only render "connection refused". A closed
+    // listener is proof; the probe is one bounded connect and never retries.
+    for (const hop of proxyProbeHops(profile.proxy)) {
+      if (!await this.proxyProbeFn(hop.host, Number(hop.port), 1500)) {
+        this.log(`${profileId}: proxy endpoint is not accepting connections (${proxyHostPort(hop)})`);
+        throw new BrowserLaunchError("preflight", "proxy_unreachable");
+      }
     }
     // Pages measure the screen divided by the scale they draw at. With this computer's scale on every
     // open, one profile would show a different screen on each computer.
@@ -3416,6 +3491,7 @@ export class Launcher {
     this.procs.delete(profileId);
     this.verifiedExternal.delete(profileId);
     this.clearIdentityCertification(profileId);
+    this.launchProof.delete(profileId);
     // Every successful call site has positively established that this exact
     // launch generation is dead. Cleaning here covers explicit stops, direct
     // window closes discovered by reconciliation, and failed-start rollback.
@@ -3805,6 +3881,18 @@ export class Launcher {
           }
         } catch (err) {
           this.log(`stop ${profileId}: graceful close failed (${err}); forcing`);
+          // A Firefox owner that timed out may have already exited. Its RPC can
+          // never answer again, so leaving the row for the next probe leaves a
+          // profile that reads "open" forever. Once the owner PID is provably
+          // gone, clear ownership (and the relay) right here.
+          if (launch.engine === "firefox" && launch.firefoxOwner) {
+            let ownerAlive = true;
+            try { ownerAlive = this.isPidAliveFn(launch.firefoxOwner.pid); } catch { ownerAlive = true; }
+            if (!ownerAlive && this.forgetLaunch(profileId, launch)) {
+              this.log(`stop ${profileId}: Firefox owner exited during close; ownership and relay cleared`);
+              return true;
+            }
+          }
         }
       }
 
@@ -4168,14 +4256,54 @@ export class Launcher {
    * primitive; a survivor is not exposed until this manager has certified its
    * full identity once for the unchanged profile/launch generation.
    */
+  private recordLaunchProof(profileId: string, state: "running" | "uncertain"): void {
+    const launch = this.store.getLaunch(profileId);
+    if (!launch) {
+      this.launchProof.delete(profileId);
+      return;
+    }
+    this.launchProof.set(profileId, {
+      state,
+      generation: `${launch.debugPort}:${launch.startedAt}`,
+      at: Date.now(),
+    });
+  }
+
+  /**
+   * Synchronous status for roster endpoints (UI cards, MCP profiles_list).
+   *
+   * `running` is only ever returned on proof this launcher gathered inside the
+   * TTL for the generation still in the table. A stored launch row alone — the
+   * leftover of a crash, a quarantine, or a dead Firefox owner — is reported as
+   * `uncertain`, which the UI renders without a Close action and the MCP layer
+   * returns as `state: "uncertain"`.
+   */
+  launchSnapshot(profileId: string): { running: boolean; state: "running" | "uncertain" | "closed" } {
+    const launch = this.store.getLaunch(profileId);
+    if (!launch) return { running: false, state: "closed" };
+    const proof = this.launchProof.get(profileId);
+    if (!proof
+      || proof.generation !== `${launch.debugPort}:${launch.startedAt}`
+      || Date.now() - proof.at > Launcher.LAUNCH_PROOF_TTL_MS) {
+      return { running: false, state: "uncertain" };
+    }
+    return proof.state === "running"
+      ? { running: true, state: "running" }
+      : { running: false, state: "uncertain" };
+  }
+
   async certifiedActive(profileId: string): Promise<boolean> {
     const starting = this.startsInFlight.get(profileId);
     if (starting) await starting.catch(() => {});
     if (!(await this.active(profileId).catch(() => false))) {
       this.clearIdentityCertification(profileId, true);
+      this.launchProof.delete(profileId);
       return false;
     }
-    if (this.isIdentityCertified(profileId)) return true;
+    if (this.isIdentityCertified(profileId)) {
+      this.recordLaunchProof(profileId, "running");
+      return true;
+    }
     const existing = this.certificationsInFlight.get(profileId);
     if (existing) return existing;
     const target = this.store.getLaunch(profileId);
@@ -4184,9 +4312,13 @@ export class Launcher {
     promise = (async () => {
       try {
         await this.verifyRunningIdentity(profileId);
-        return this.isIdentityCertified(profileId) && await this.active(profileId).catch(() => false);
+        const certified = this.isIdentityCertified(profileId) && await this.active(profileId).catch(() => false);
+        this.recordLaunchProof(profileId, certified ? "running" : "uncertain");
+        return certified;
       } catch (error) {
         this.clearIdentityCertification(profileId, true);
+        // A refusal is not proof of death: report it as uncertain, never closed.
+        this.recordLaunchProof(profileId, "uncertain");
         const current = this.store.getLaunch(profileId);
         if (!current || `${current.debugPort}:${current.startedAt}` !== targetGeneration) return false;
         const detail = error instanceof Error ? error.message : String(error);
@@ -4199,6 +4331,7 @@ export class Launcher {
             proven.staleLogged = true;
             this.log(`${profileId}: profile changed while open (${mismatch}); the browser keeps running and the change applies at the next open`);
           }
+          this.recordLaunchProof(profileId, "running");
           return true;
         }
         if (mismatch) {
@@ -4791,6 +4924,7 @@ export class Launcher {
         }
         const operationallyVerified = liveness.cdpAlive
           && (!!trackedProc || liveness.process === "alive");
+        this.recordLaunchProof(launch.profileId, operationallyVerified ? "running" : "uncertain");
         if (!operationallyVerified) {
           const reason = liveness.process === "recovering"
             ? "PID recovery grace"

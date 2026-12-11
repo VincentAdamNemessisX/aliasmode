@@ -306,6 +306,15 @@ test("listUiProfiles reflects running status from the launches table", () => {
   s.close();
 });
 
+test("a launch row no manager can certify is reported as uncertain, not running", () => {
+  const s = store();
+  s.recordLaunch({ profileId: "k1d0cd11", pid: 1, debugPort: 9412, ws: "ws://x", startedAt: 123 });
+  const [p] = listUiProfiles(s, () => ({ running: false, state: "uncertain" }));
+  expect(p!.running).toBe(false);
+  expect(p!.state).toBe("uncertain");
+  s.close();
+});
+
 test("open/close routes call the launcher", async () => {
   const s = store();
   const calls: string[] = [];
@@ -725,6 +734,7 @@ test("GET /ui/api/profiles carries remote health and node freshness through loca
       healthObservedAt: 1_000,
       engine: "chromium",
       running: false,
+      state: "closed",
     }],
     healthSources: [{ sourceId: "node-a", lastSnapshotAt: 1_000, stale: false }],
   });

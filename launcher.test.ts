@@ -2495,6 +2495,39 @@ test("proxy relay failures do not expose upstream or target details through laun
   store.close();
 });
 
+test("start() refuses a closed proxy endpoint before spawning a browser", async () => {
+  const store = seeded();
+  const f = fleet();
+  let spawned = 0;
+  const logs: string[] = [];
+  const launcher = new Launcher({
+    store,
+    binaryPath: "/fake/cloak",
+    dataRoot: testDataRoot(store),
+    portProbe: () => true,
+    spawn: (bin, args) => { spawned++; return f.spawn(bin, args); },
+    fetch: f.fetchFn,
+    ensureCookies: async () => ({ injected: false }),
+    navigate: async () => {},
+    labelWindow: async () => {},
+    killPid: async () => {},
+    browserClose: async () => false,
+    cdpReadyTimeoutMs: 1000,
+    proxyProbe: async () => false,
+    log: (message) => logs.push(message),
+  });
+
+  const failure = await launcher.start("k1d0cd11").then(() => null, (error: unknown) => error);
+  expect(failure).toBeInstanceOf(BrowserLaunchError);
+  expect((failure as BrowserLaunchError).preflightReason).toBe("proxy_unreachable");
+  expect(spawned).toBe(0);
+  // Exactly one probe, logged with host:port only (never credentials).
+  const endpointLines = logs.filter((line) => line.includes("not accepting connections ("));
+  expect(endpointLines).toHaveLength(1);
+  expect(endpointLines[0]).toContain("1.2.3.4:8080");
+  store.close();
+});
+
 test("proxied launch preserves stored timezone and routes through the relay", async () => {
   const store = seeded();
   const original = store.getProfile("k1d0cd11")!;
@@ -4875,6 +4908,8 @@ test("start() labels the window with '<name> · #<serial> — '", async () => {
     killPid: async () => {},
     browserClose: async () => false,
     cdpReadyTimeoutMs: 1000,
+    // SAMPLE's saved proxy is intentionally unreachable; this test is about the window label.
+    proxyProbe: async () => true,
   });
   await launcher.start("k1d0cd11");
   const serial = store.getSerial("k1d0cd11");

@@ -1129,7 +1129,7 @@ export class AgentControlSession {
       proxy: p.proxy,
       proxyError: p.proxyError,
       permission: "edit",
-      running: !!this.deps.store.getLaunch(p.id),
+      running: this.launchStatus(p.id).running,
     }));
     const targets = selectProxyProfiles(inventory, scope).sort((a, b) => a.id.localeCompare(b.id));
     if (scope.ids && targets.length > 0) {
@@ -1564,6 +1564,21 @@ export class AgentControlSession {
     return await (this.deps.firefoxCall ?? callFirefoxOwner)(launch.firefoxOwner, operation, payload);
   }
 
+  /**
+   * Certified status for roster answers. A stored launch row is not proof that a
+   * browser is alive; only the launcher's fresh proof is. Doubles that predate
+   * the proof ledger fall back to the row.
+   */
+  private launchStatus(profileId: string): { running: boolean; state: "running" | "uncertain" | "closed" } {
+    const snapshot = (this.deps.launcher as {
+      launchSnapshot?: (id: string) => { running: boolean; state: "running" | "uncertain" | "closed" };
+    }).launchSnapshot?.(profileId);
+    if (snapshot) return snapshot;
+    return this.deps.store.getLaunch(profileId)
+      ? { running: true, state: "running" }
+      : { running: false, state: "closed" };
+  }
+
   private async listProfiles(): Promise<SafeProfile[]> {
     await this.deps.launcher.reconcileOrphans();
     if (this.deps.cloudBrowser) {
@@ -1571,6 +1586,7 @@ export class AgentControlSession {
       return roster.profiles.map((profile) => {
         const launch = this.deps.store.getLaunch(profile.id);
         const localCached = this.deps.store.getProfile(profile.id);
+        const status = this.launchStatus(profile.id);
         let safeCloudProxy: string | null | undefined = profile.proxy;
         if (profile.proxy && localCached?.proxy && isMihomoProxy(localCached.proxy)) {
           safeCloudProxy = proxyRedactedLabel(localCached.proxy);
@@ -1590,8 +1606,9 @@ export class AgentControlSession {
           proxy: safeCloudProxy,
           expectedVersion: profile.version,
           permission: profile.permission,
-          running: !!launch,
-          ...(launch ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
+          running: status.running,
+          state: status.state,
+          ...(launch && status.running ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
         };
       });
     }
@@ -1599,20 +1616,23 @@ export class AgentControlSession {
       const roster = await this.deps.remote.listRoster();
       return roster.profiles.map((profile) => {
         const launch = this.deps.store.getLaunch(profile.id);
+        const status = this.launchStatus(profile.id);
         return {
           id: profile.id,
           name: profile.name,
           group: profile.group,
           platform: profile.platform ?? "",
           tags: profile.tags ?? [],
-          running: !!launch,
-          ...(launch ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
+          running: status.running,
+          state: status.state,
+          ...(launch && status.running ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
         };
       });
     }
     const hideRawPort = Boolean(this.deps.protectedProfiles);
     return this.deps.store.listProfiles().map((profile) => {
       const launch = this.deps.store.getLaunch(profile.id);
+      const status = this.launchStatus(profile.id);
       const protectedState = this.protectedPolicy(profile.id);
       const proxyMode: "direct" | "local-clash" | "node" = !profile.proxy
         ? "direct"
@@ -1634,8 +1654,9 @@ export class AgentControlSession {
         tags: profile.tags ?? [],
         proxy: safeProxy,
         proxyMode,
-        running: !!launch,
-        ...(launch ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : hideRawPort ? {} : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
+        running: status.running,
+        state: status.state,
+        ...(launch && status.running ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : hideRawPort ? {} : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
         ...(protectedState ? { protectedByMaitian: true, maitianAccounts: protectedState.accountNames, busy: protectedState.busy, nightGuardActive: protectedState.nightGuardActive } : {}),
       };
     });

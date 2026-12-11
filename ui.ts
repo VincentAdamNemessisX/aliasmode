@@ -136,6 +136,12 @@ export interface UiProfile {
   /** Operator-chosen "custom NO.", or "" when the serial is used instead. */
   customNo: string;
   running: boolean;
+  /**
+   * Certified lifecycle state. `uncertain` means a launch row exists but this
+   * manager cannot prove the browser is alive right now: render it without an
+   * Open or Close action instead of claiming the profile is open.
+   */
+  state: "running" | "uncertain" | "closed";
   /** The open browser runs with an older proxy or fingerprint than the saved one. */
   restartPending?: boolean;
   /** Cookies added while the profile was closed; the next start sets them. */
@@ -228,12 +234,20 @@ function openResponse(
  * from the launches table, which is authoritative for every browser THIS manager
  * started — campaign-launched or dashboard-launched alike (one manager per box).
  */
-export function listUiProfiles(store: ProfileStore): UiProfile[] {
+export function listUiProfiles(
+  store: ProfileStore,
+  readLaunch: (profileId: string) => { running: boolean; state: "running" | "uncertain" | "closed" } =
+    (profileId) => {
+      const launch = store.getLaunch(profileId);
+      return launch ? { running: true, state: "running" } : { running: false, state: "closed" };
+    },
+): UiProfile[] {
   const launches = new Map(store.listLaunches().map((l) => [l.profileId, l]));
   const meta = store.listProfileMeta();
   const pendingCookies = store.pendingCookieCounts();
   return store.listProfiles().map((p) => {
     const l = launches.get(p.id);
+    const status = readLaunch(p.id);
     return {
       id: p.id,
       name: p.name,
@@ -254,7 +268,8 @@ export function listUiProfiles(store: ProfileStore): UiProfile[] {
       lastOpenAt: meta.get(p.id)?.lastOpenAt ?? 0,
       customNo: p.customNo ?? "",
       mobilePersona: isMobileUserAgent(p.ua),
-      running: !!l,
+      running: status.running,
+      state: status.state,
       ...(l && launchIdentityChanged(p, l) ? { restartPending: true } : {}),
       ...(pendingCookies.get(p.id) ? { pendingCookieCount: pendingCookies.get(p.id) } : {}),
       ...(profileEngine(p) === "chromium" ? { debugPort: l?.debugPort } : {}),
@@ -1918,6 +1933,15 @@ export async function handleUiRequest(
       if (options.cloudBrowser) {
         return Response.json(await options.cloudBrowser.listRoster());
       }
+      // Partial launcher doubles (tests, embedded hosts) may not implement the
+      // proof ledger; fall back to the row so the roster still answers.
+      const launchStatus = (profileId: string): { running: boolean; state: "running" | "uncertain" | "closed" } => {
+        const snapshot = (launcher as { launchSnapshot?: (id: string) => { running: boolean; state: "running" | "uncertain" | "closed" } }).launchSnapshot?.(profileId);
+        if (snapshot) return snapshot;
+        return store.getLaunch(profileId)
+          ? { running: true, state: "running" }
+          : { running: false, state: "closed" };
+      };
       if (remote) {
         // Remote mode: the roster is the hub's (with lock + session status); layer
         // on this machine's local running state. Probe live CDP ports first and drop
@@ -1929,8 +1953,15 @@ export async function handleUiRequest(
         const profiles = roster.profiles.map((p) => {
           const { debugPort: _debugPort, ...profile } = p as typeof p & { debugPort?: number };
           const l = store.getLaunch(p.id);
+          const status = launchStatus(p.id);
           const engine = profileEngine(p);
-          return { ...profile, engine, running: !!l, ...(engine === "chromium" ? { debugPort: l?.debugPort } : {}) };
+          return {
+            ...profile,
+            engine,
+            running: status.running,
+            state: status.state,
+            ...(engine === "chromium" && status.running ? { debugPort: l?.debugPort } : {}),
+          };
         });
         return Response.json({ profiles, healthSources: roster.healthSources });
       }
@@ -1939,7 +1970,12 @@ export async function handleUiRequest(
       // otherwise show "running" forever and hide the Open action. reconcileOrphans
       // probes active() per launch and drops dead rows (it never kills processes).
       await launcher.reconcileOrphans();
-      return Response.json({ profiles: listUiProfiles(store), healthSources: [], groups: store.listGroups(), folders: store.listFolders() });
+      return Response.json({
+        profiles: listUiProfiles(store, launchStatus),
+        healthSources: [],
+        groups: store.listGroups(),
+        folders: store.listFolders(),
+      });
     } catch (error) {
       // Bun renders an uncaught route exception as an HTML 500 page. The React
       // client then cannot expose the actual hub/reconciliation error and only
