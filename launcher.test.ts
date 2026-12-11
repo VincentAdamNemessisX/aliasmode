@@ -2405,6 +2405,8 @@ test("proxy relay failures do not expose upstream or target details through laun
 
 test("start() refuses a closed proxy endpoint before spawning a browser", async () => {
   const store = seeded();
+  // The reported shape: a local node port that stopped listening.
+  store.upsertProfile({ ...store.getProfile("k1d0cd11")!, proxy: { type: "http", host: "127.0.0.1", port: "28888", user: "", pass: "" } });
   const f = fleet();
   let spawned = 0;
   const logs: string[] = [];
@@ -2432,7 +2434,7 @@ test("start() refuses a closed proxy endpoint before spawning a browser", async 
   // Exactly one probe, logged with host:port only (never credentials).
   const endpointLines = logs.filter((line) => line.includes("not accepting connections ("));
   expect(endpointLines).toHaveLength(1);
-  expect(endpointLines[0]).toContain("1.2.3.4:8080");
+  expect(endpointLines[0]).toContain("127.0.0.1:28888");
   // Every refusal, not just server errors, leaves one countable line.
   expect(logs.some((line) => /^launch_failed profile=[a-f0-9]{8} stage=launch:preflight:proxy_unreachable/.test(line))).toBe(true);
   // Attribution via a short hash: the line itself never carries the profile id.
@@ -2443,6 +2445,7 @@ test("start() refuses a closed proxy endpoint before spawning a browser", async 
 
 test("a slow proxy handshake is inconclusive: warn, then open", async () => {
   const store = seeded();
+  store.upsertProfile({ ...store.getProfile("k1d0cd11")!, proxy: { type: "http", host: "127.0.0.1", port: "28888", user: "", pass: "" } });
   const f = fleet();
   let spawned = 0;
   const logs: string[] = [];
@@ -2465,7 +2468,7 @@ test("a slow proxy handshake is inconclusive: warn, then open", async () => {
 
   await launcher.start("k1d0cd11");
   expect(spawned).toBe(1);
-  expect(logs.some((line) => line.includes("proxy probe inconclusive") && line.includes("1.2.3.4:8080"))).toBe(true);
+  expect(logs.some((line) => line.includes("proxy probe inconclusive") && line.includes("127.0.0.1:28888"))).toBe(true);
   await launcher.stop("k1d0cd11");
   store.close();
 });
