@@ -2258,4 +2258,68 @@ describe("Core Mihomo security, SSRF, split-brain & regression coverage", () => 
     },
     25_000,
   );
+
+  test(
+    "startMihomoRelay bounds upstream HTTP 407 retry storm via loopback circuit breaker",
+    async () => {
+      const mihomoBin = resolveMihomoBinary();
+      if (!mihomoBin) return;
+
+      let upstream407Hits = 0;
+      const rejectingProxy = net.createServer((sock) => {
+        sock.once("data", () => {
+          upstream407Hits += 1;
+          sock.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\n\r\n");
+        });
+        sock.on("error", () => sock.destroy());
+      });
+      await new Promise<void>((resolve) => rejectingProxy.listen(0, "127.0.0.1", () => resolve()));
+      const rejectPort = (rejectingProxy.address() as net.AddressInfo).port;
+
+      const logs: string[] = [];
+      const relay = await startMihomoRelay(
+        { type: "http", host: "127.0.0.1", port: String(rejectPort), user: "u", pass: "wrong-mihomo-pass" },
+        {
+          allowLoopbackTargets: true,
+          startupTimeoutMs: 8_000,
+          log: (m) => logs.push(m),
+          authBreaker: { failureThreshold: 3, cooldownMs: 30_000 },
+        },
+      );
+      try {
+        const exchange = (port: number) => new Promise<string>((resolve) => {
+          const sock = net.connect({ host: "127.0.0.1", port });
+          let out = Buffer.alloc(0);
+          sock.on("connect", () => sock.write("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"));
+          sock.on("data", (d: Buffer) => { out = Buffer.concat([out, d]); });
+          sock.on("close", () => resolve(out.toString("latin1")));
+          sock.on("error", () => resolve(out.toString("latin1")));
+          setTimeout(() => { sock.destroy(); resolve(out.toString("latin1")); }, 2_000);
+        });
+
+        for (let i = 0; i < 6; i++) {
+          await exchange(relay.port);
+          if (!logs.some((l) => l.includes("proxy_auth_breaker state=open"))) {
+            await Bun.sleep(60);
+          }
+        }
+        // Circuit breaker must have tripped; record upstream hits once open, then fire 6 more
+        // requests and prove zero additional upstream dials occur while open.
+        expect(logs.some((l) => l.includes("proxy_auth_breaker state=open"))).toBe(true);
+        const hitsAfterTrip = upstream407Hits;
+        const postTripReplies: string[] = [];
+        for (let i = 0; i < 6; i++) {
+          postTripReplies.push(await exchange(relay.port));
+        }
+        expect(upstream407Hits).toBe(hitsAfterTrip);
+        expect(hitsAfterTrip).toBeLessThanOrEqual(8);
+        expect(logs.join("\n")).not.toContain("wrong-mihomo-pass");
+        expect(postTripReplies.every((r) => r.startsWith("HTTP/1.1 502 Bad Gateway") && r.includes("circuit open"))).toBe(true);
+      } finally {
+        relay.close();
+        rejectingProxy.close();
+      }
+    },
+    20_000,
+  );
 });

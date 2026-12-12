@@ -167,4 +167,127 @@ describe("local Mihomo MCP tools", () => {
       await h.cleanup();
     }
   });
+
+  test("enforces strict MCP preProxy schema and supports first-class preProxyUri on create and update", async () => {
+    const h = await createMcpHarness();
+    try {
+      // Undeclared top-level preProxy object must be rejected (never silently dropped).
+      const badTopLevel = await h.client.callTool({
+        name: "aliasmode_profile_create",
+        arguments: {
+          name: "BadTopLevel",
+          proxy: { type: "http", host: "exit.example.com", port: "9098", user: "u2", pass: "p2" },
+          preProxy: { type: "http", host: "pre.example.com", port: "9097", user: "u1", pass: "p1" },
+        },
+      });
+      expect(badTopLevel.isError).toBe(true);
+      expect(JSON.stringify(badTopLevel)).toContain("preProxyMode");
+      expect(h.store.listProfiles()).toHaveLength(0);
+
+      // Undeclared nested proxy.preProxy must also be rejected (enforces additionalProperties: false).
+      const badNested = await h.client.callTool({
+        name: "aliasmode_profile_create",
+        arguments: {
+          name: "BadNested",
+          proxy: {
+            type: "http",
+            host: "exit.example.com",
+            port: "9098",
+            user: "u2",
+            pass: "p2",
+            preProxy: { type: "http", host: "127.0.0.1", port: "9097", user: "u1", pass: "p1" },
+          },
+        },
+      });
+      expect(badNested.isError).toBe(true);
+      expect(JSON.stringify(badNested)).toContain("proxy.preProxy");
+      expect(h.store.listProfiles()).toHaveLength(0);
+
+      // Valid first-class create with inline proxy + preProxyMode + preProxyUri (HTTP).
+      const created = await h.client.callTool({
+        name: "aliasmode_profile_create",
+        arguments: {
+          name: "ChainedCreate",
+          engine: "firefox",
+          proxy: { type: "http", host: "exit.example.com", port: "9098", user: "u2", pass: "secret-exit-pass" },
+          preProxyMode: "node",
+          preProxyUri: "http://preuser:secret-pre-pass@pre.example.com:9097",
+          temporary: true,
+        },
+      });
+      expect(created.isError).not.toBe(true);
+      const createdId = (created.structuredContent as { id: string }).id;
+      const saved = h.store.getProfile(createdId);
+      expect(saved?.proxy).toMatchObject({
+        type: "http",
+        host: "exit.example.com",
+        port: "9098",
+        user: "u2",
+        pass: "secret-exit-pass",
+        preProxy: {
+          type: "http",
+          host: "pre.example.com",
+          port: "9097",
+          user: "preuser",
+          pass: "secret-pre-pass",
+        },
+      });
+
+      // Roster reports redacted preProxyMode without leaking credentials.
+      const listed = await h.client.callTool({ name: "aliasmode_profiles_list", arguments: {} });
+      const listedText = JSON.stringify(listed);
+      expect(listedText).not.toContain("secret-exit-pass");
+      expect(listedText).not.toContain("secret-pre-pass");
+      expect(listedText).not.toContain("preuser");
+      const row = (listed.structuredContent as { profiles: Array<Record<string, unknown>> }).profiles
+        .find((p) => p.id === createdId);
+      expect(row).toMatchObject({ proxyMode: "node", preProxyMode: "node" });
+
+      // Update preProxyUri to SOCKS5, then clear with preProxyMode: "none".
+      const updated = await h.client.callTool({
+        name: "aliasmode_profile_update",
+        arguments: {
+          profileId: createdId,
+          preProxyMode: "node",
+          preProxyUri: "socks5://su:secret-socks@socks.example.com:1080",
+        },
+      });
+      expect(updated.isError).not.toBe(true);
+      expect(h.store.getProfile(createdId)?.proxy?.preProxy).toMatchObject({
+        type: "socks5",
+        host: "socks.example.com",
+        port: "1080",
+        user: "su",
+        pass: "secret-socks",
+      });
+
+      const cleared = await h.client.callTool({
+        name: "aliasmode_profile_update",
+        arguments: { profileId: createdId, preProxyMode: "none" },
+      });
+      expect(cleared.isError).not.toBe(true);
+      expect(h.store.getProfile(createdId)?.proxy?.preProxy).toBeUndefined();
+
+      // Self-loop and invalid credentials error must reject and never echo secrets.
+      const selfLoop = await h.client.callTool({
+        name: "aliasmode_profile_update",
+        arguments: {
+          profileId: createdId,
+          preProxyMode: "node",
+          preProxyUri: "http://u2:secret-exit-pass@exit.example.com:9098",
+        },
+      });
+      expect(selfLoop.isError).toBe(true);
+      expect(JSON.stringify(selfLoop)).not.toContain("secret-exit-pass");
+
+      // preProxyMode=node without preProxyUri must fail.
+      const missingUri = await h.client.callTool({
+        name: "aliasmode_profile_update",
+        arguments: { profileId: createdId, preProxyMode: "node" },
+      });
+      expect(missingUri.isError).toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+  });
 });

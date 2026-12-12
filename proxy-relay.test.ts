@@ -327,3 +327,123 @@ test("relay.close destroys accepted clients and upstream sockets, not only the l
   await Promise.all([clientClosed, upstreamClosed]);
   up.close();
 });
+
+test("HTTP 407 retry storm trips circuit breaker after threshold and fast-fails locally with 502", async () => {
+  let upstreamHits = 0;
+  let allowAuth = false;
+  const server = net.createServer((sock) => {
+    upstreamHits += 1;
+    let buf = Buffer.alloc(0);
+    const onData = (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf("\r\n\r\n");
+      if (end === -1) return;
+      sock.removeListener("data", onData);
+      if (!allowAuth) {
+        sock.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\n\r\n");
+        return;
+      }
+      sock.write("HTTP/1.1 200 Connection established\r\n\r\n");
+      sock.on("data", (d) => sock.write(d));
+    };
+    sock.on("data", onData);
+    sock.on("error", () => sock.destroy());
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const upPort = (server.address() as net.AddressInfo).port;
+
+  let now = 10_000;
+  const logs: string[] = [];
+  const relay = await startProxyRelay(
+    { host: "127.0.0.1", port: upPort, user: "puser", pass: "WRONG-SECRET-PASS" },
+    {
+      log: (m) => logs.push(m),
+      authBreaker: { failureThreshold: 3, cooldownMs: 15_000, now: () => now },
+    },
+  );
+  try {
+    const responses: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      responses.push(await clientExchange(relay.port, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"));
+    }
+    // Upstream was dialed only 3 times; the remaining 5 were short-circuited locally.
+    expect(upstreamHits).toBe(3);
+    expect(responses.every((r) => r.startsWith("HTTP/1.1 502 Bad Gateway"))).toBe(true);
+    expect(responses.every((r) => !r.includes("407"))).toBe(true);
+    expect(responses[3]).toContain("circuit open");
+    expect(logs.filter((l) => l.includes("proxy_auth_breaker state=open"))).toHaveLength(1);
+    expect(logs.join("\n")).not.toContain("WRONG-SECRET-PASS");
+
+    // Advance past cooldown and restore upstream auth: half-open probe recovers cleanly.
+    now += 15_000;
+    allowAuth = true;
+    const recovered = await clientExchange(
+      relay.port,
+      "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+      undefined,
+      "pong",
+    );
+    expect(recovered).toContain("200 Connection established");
+    expect(recovered).toContain("pong");
+    expect(upstreamHits).toBe(4);
+    expect(logs.some((l) => l.includes("proxy_auth_breaker state=closed"))).toBe(true);
+  } finally {
+    relay.close();
+    server.close();
+  }
+});
+
+test("plain HTTP 407 and SOCKS5 auth storm both trip the relay circuit breaker without leaking 407", async () => {
+  let httpHits = 0;
+  const httpUp = net.createServer((sock) => {
+    httpHits += 1;
+    sock.once("data", () => sock.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"));
+    sock.on("error", () => sock.destroy());
+  });
+  await new Promise<void>((resolve) => httpUp.listen(0, "127.0.0.1", () => resolve()));
+  const httpPort = (httpUp.address() as net.AddressInfo).port;
+  const httpRelay = await startProxyRelay(
+    { host: "127.0.0.1", port: httpPort, user: "u", pass: "bad" },
+    { authBreaker: { failureThreshold: 2, cooldownMs: 60_000 } },
+  );
+  try {
+    const outs: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      outs.push(await clientExchange(httpRelay.port, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"));
+    }
+    expect(httpHits).toBe(2);
+    expect(outs.every((o) => o.startsWith("HTTP/1.1 502 Bad Gateway") && !o.includes("407"))).toBe(true);
+  } finally {
+    httpRelay.close();
+    httpUp.close();
+  }
+
+  let socksHits = 0;
+  const socksUp = net.createServer((sock) => {
+    socksHits += 1;
+    let stage = 0;
+    sock.on("data", () => {
+      if (stage === 0) { stage = 1; sock.write(Buffer.from([5, 2])); }
+      else { sock.end(Buffer.from([1, 1])); }
+    });
+    sock.on("error", () => sock.destroy());
+  });
+  await new Promise<void>((resolve) => socksUp.listen(0, "127.0.0.1", () => resolve()));
+  const socksPort = (socksUp.address() as net.AddressInfo).port;
+  const socksRelay = await startProxyRelay(
+    { type: "socks5", host: "127.0.0.1", port: socksPort, user: "u", pass: "bad" },
+    { authBreaker: { failureThreshold: 2, cooldownMs: 60_000 } },
+  );
+  try {
+    const outs: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      outs.push(await clientExchange(socksRelay.port, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"));
+    }
+    expect(socksHits).toBe(2);
+    expect(outs.every((o) => o.startsWith("HTTP/1.1 502 Bad Gateway"))).toBe(true);
+    expect(outs[2]).toContain("circuit open");
+  } finally {
+    socksRelay.close();
+    socksUp.close();
+  }
+});
