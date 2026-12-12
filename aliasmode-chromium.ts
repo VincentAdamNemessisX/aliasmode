@@ -3,8 +3,8 @@
  * the opt-in Chromium 155 beta, and CloakBrowser. Each is pinned by archive and
  * executable SHA-256, and lives in the app's data folder, which survives app updates.
  */
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { cp, readdir, readFile, rename, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import {
@@ -48,6 +48,8 @@ const MACOS_BUILD = {
   size: 159506881,
   executable: "Chromium.app/Contents/MacOS/Chromium",
   executableSha256: "cb03f4622ea0dbbcb4fc0a5b8a2a3d63ed2e59f427230d4dcb6d494fdabf1744",
+  // SHA-256 of the Mach-O binary outside LC_CODE_SIGNATURE (invariant across `codesign --force --deep --sign -`).
+  executableCodeSha256: "99a29046d967ea83290251753e12cc77acd51e1e4f2010e9471ed2abd2cece09",
   hostScale: false,
   windowLabel: true,
   webRtcIp: true,
@@ -74,6 +76,10 @@ const BUILD = chromiumBuild(process.platform);
 export const ALIASMODE_CHROMIUM_ARCHIVE_URL = BUILD.url;
 export const ALIASMODE_CHROMIUM_ARCHIVE_SHA256 = BUILD.archiveSha256;
 export const ALIASMODE_CHROMIUM_EXECUTABLE_SHA256 = BUILD.executableSha256;
+export const ALIASMODE_CHROMIUM_CODE_SLICE_SHA256 = MACOS_BUILD.executableCodeSha256;
+export const ALIASMODE_CHROMIUM_BRAND_NAME = "AliasMode Chromium";
+export const ALIASMODE_CHROMIUM_BUNDLE_ID = "org.chromium.Chromium";
+export const ALIASMODE_CHROMIUM_BRAND_MANIFEST = ".aliasmode-brand.json";
 /** The pinned Windows build can draw pages at the display's own scale; an earlier build must get scale 1. */
 export const ALIASMODE_CHROMIUM_HOST_SCALE = WINDOWS_BUILD.hostScale;
 /** The pinned builds take --aliasmode-window-label. */
@@ -97,6 +103,7 @@ interface PinnedRuntime {
   archiveRoot: string;
   executable: string;
   executableSha256: string;
+  executableCodeSha256?: string;
 }
 
 function chromium155(platform: NodeJS.Platform): PinnedRuntime {
@@ -111,6 +118,7 @@ function chromium155(platform: NodeJS.Platform): PinnedRuntime {
     archiveRoot: build.root,
     executable: build.executable,
     executableSha256: build.executableSha256,
+    ...(platform === "darwin" ? { executableCodeSha256: MACOS_BUILD.executableCodeSha256 } : {}),
   };
 }
 
@@ -253,9 +261,151 @@ export interface AliasmodeChromiumDeps {
   download?: (url: string, output: string) => Promise<void>;
   extract?: (archive: string, directory: string) => Promise<void>;
   hashFile?: (path: string) => Promise<string>;
+  /** Hash the Mach-O binary outside LC_CODE_SIGNATURE (injectable for tests). */
+  hashCodeSlice?: (path: string) => Promise<string>;
   sleep?: (ms: number) => Promise<void>;
-  /** Prepare the downloaded runtime's Windows sandbox file access. */
+  /** Prepare the downloaded runtime (Windows sandbox ACLs, macOS Info.plist branding & codesign). */
   run?: (command: string[]) => Promise<void>;
+}
+
+const MACHO_64_LE_MAGIC = 0xfeedfacf;
+const LC_SEGMENT_64 = 0x19;
+const LC_CODE_SIGNATURE = 0x1d;
+const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
+
+/**
+ * Compute the SHA-256 of a 64-bit little-endian Mach-O executable excluding its
+ * trailing LC_CODE_SIGNATURE blob and the three header size fields that `codesign`
+ * updates when sealing an ad-hoc signature (`__LINKEDIT.vmsize`, `__LINKEDIT.filesize`,
+ * and `LC_CODE_SIGNATURE.datasize`). This remains bit-for-bit invariant across
+ * `codesign --force --deep --sign -` on every macOS host while still pinning all
+ * executable code, load commands, and dylib paths.
+ */
+export async function machoCodeSliceSha256(path: string): Promise<string> {
+  const buf = Buffer.from(await readFile(path));
+  if (buf.length < 32 || buf.readUInt32LE(0) !== MACHO_64_LE_MAGIC) {
+    throw new Error(`expected a 64-bit Mach-O executable at ${path}`);
+  }
+  const ncmds = buf.readUInt32LE(16);
+  const sizeofcmds = buf.readUInt32LE(20);
+  if (32 + sizeofcmds > buf.length) {
+    throw new Error(`truncated Mach-O load commands at ${path}`);
+  }
+  let off = 32;
+  let dataoff = 0;
+  let datasize = 0;
+  for (let i = 0; i < ncmds; i++) {
+    if (off + 8 > 32 + sizeofcmds) throw new Error(`corrupt Mach-O load command table at ${path}`);
+    const cmd = buf.readUInt32LE(off);
+    const cmdsize = buf.readUInt32LE(off + 4);
+    if (cmdsize < 8 || off + cmdsize > 32 + sizeofcmds) {
+      throw new Error(`corrupt Mach-O load command size at ${path}`);
+    }
+    if (cmd === LC_SEGMENT_64 && cmdsize >= 56) {
+      const segname = buf.subarray(off + 8, off + 24).toString("ascii").replace(/\0+$/, "");
+      if (segname === "__LINKEDIT") {
+        buf.fill(0, off + 32, off + 40);
+        buf.fill(0, off + 48, off + 56);
+      }
+    } else if (cmd === LC_CODE_SIGNATURE && cmdsize >= 16) {
+      dataoff = buf.readUInt32LE(off + 8);
+      datasize = buf.readUInt32LE(off + 12);
+      buf.fill(0, off + 12, off + 16);
+    }
+    off += cmdsize;
+  }
+  if (dataoff <= 0 || dataoff > buf.length || dataoff + datasize > buf.length) {
+    throw new Error(`Mach-O executable at ${path} has no valid LC_CODE_SIGNATURE`);
+  }
+  return createHash("sha256").update(buf.subarray(0, dataoff)).digest("hex");
+}
+
+interface MacosBrandManifest {
+  version: 1;
+  displayName: string;
+  bundleIdentifier: string;
+  sourceExecutableSha256: string;
+  codeSliceSha256: string;
+  sealedExecutableSha256: string;
+}
+
+function readValidMacosBrandManifest(runtimeDir: string, spec: PinnedRuntime): MacosBrandManifest | null {
+  try {
+    const raw = JSON.parse(readFileSync(join(runtimeDir, ALIASMODE_CHROMIUM_BRAND_MANIFEST), "utf8")) as Record<string, unknown>;
+    if (
+      raw.version !== 1
+      || raw.displayName !== ALIASMODE_CHROMIUM_BRAND_NAME
+      || raw.bundleIdentifier !== ALIASMODE_CHROMIUM_BUNDLE_ID
+      || raw.sourceExecutableSha256 !== spec.executableSha256
+      || raw.codeSliceSha256 !== spec.executableCodeSha256
+      || typeof raw.sealedExecutableSha256 !== "string"
+      || !HEX_SHA256_RE.test(raw.sealedExecutableSha256)
+    ) {
+      return null;
+    }
+    return raw as unknown as MacosBrandManifest;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Rewrite macOS Chromium.app's CFBundleName & CFBundleDisplayName to "AliasMode Chromium"
+ * (preserving org.chromium.Chromium), ad-hoc re-sign & strictly verify the bundle, confirm
+ * the Mach-O code slice still matches our pinned digest, and record the sealed executable hash.
+ */
+async function brandMacosChromiumApp(
+  runtimeDir: string,
+  executable: string,
+  spec: PinnedRuntime,
+  deps: AliasmodeChromiumDeps,
+): Promise<void> {
+  const exec = deps.run ?? run;
+  const hashFile = deps.hashFile ?? sha256File;
+  const hashCodeSlice = deps.hashCodeSlice ?? machoCodeSliceSha256;
+  const appBundle = join(runtimeDir, "Chromium.app");
+  const infoPlist = join(appBundle, "Contents", "Info.plist");
+  await exec(["plutil", "-replace", "CFBundleName", "-string", ALIASMODE_CHROMIUM_BRAND_NAME, infoPlist]);
+  await exec(["plutil", "-replace", "CFBundleDisplayName", "-string", ALIASMODE_CHROMIUM_BRAND_NAME, infoPlist]);
+  await exec(["codesign", "--force", "--deep", "--sign", "-", appBundle]);
+  await exec(["codesign", "--verify", "--deep", "--strict", appBundle]);
+  if (spec.executableCodeSha256) {
+    const codeHash = await hashCodeSlice(executable);
+    if (codeHash !== spec.executableCodeSha256) {
+      throw new Error(`${spec.label} Mach-O code slice changed unexpectedly during macOS branding`);
+    }
+  }
+  const sealedExecutableSha256 = await hashFile(executable);
+  if (!HEX_SHA256_RE.test(sealedExecutableSha256)) {
+    throw new Error(`${spec.label} sealed executable hash is invalid`);
+  }
+  const manifest: MacosBrandManifest = {
+    version: 1,
+    displayName: ALIASMODE_CHROMIUM_BRAND_NAME,
+    bundleIdentifier: ALIASMODE_CHROMIUM_BUNDLE_ID,
+    sourceExecutableSha256: spec.executableSha256,
+    codeSliceSha256: spec.executableCodeSha256 ?? "",
+    sealedExecutableSha256,
+  };
+  const manifestPath = join(runtimeDir, ALIASMODE_CHROMIUM_BRAND_MANIFEST);
+  const tmpPath = `${manifestPath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(manifest, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  renameSync(tmpPath, manifestPath);
+}
+
+/**
+ * Approved SHA-256 of the installed AliasMode Chromium 155 executable.
+ * On macOS, returns the sealed post-codesign SHA-256 from `.aliasmode-brand.json`
+ * when present (which Launcher cross-checks against the pinned Mach-O code slice);
+ * otherwise returns the upstream pinned SHA-256.
+ */
+export function approvedAliasmodeChromiumSha256(root: string, platform = process.platform): string {
+  const spec = chromium155(platform);
+  if (platform === "darwin") {
+    const manifest = readValidMacosBrandManifest(join(root, spec.dir), spec);
+    if (manifest) return manifest.sealedExecutableSha256;
+  }
+  return spec.executableSha256;
 }
 
 async function run(command: string[]): Promise<void> {
@@ -412,11 +562,28 @@ async function prepareWindowsAccess(target: string, deps: AliasmodeChromiumDeps,
 
 async function install(spec: PinnedRuntime, root: string, deps: AliasmodeChromiumDeps, platform: NodeJS.Platform): Promise<string> {
   const hashFile = deps.hashFile ?? sha256File;
+  const hashCodeSlice = deps.hashCodeSlice ?? machoCodeSliceSha256;
   const target = join(root, spec.dir);
   const executable = join(target, spec.executable);
-  if (existsSync(executable) && await hashFile(executable) === spec.executableSha256) {
-    await prepareWindowsAccess(target, deps, platform);
-    return executable;
+  const needsMacosBrand = platform === "darwin" && spec.runtime === "aliasmode";
+  if (existsSync(executable)) {
+    if (needsMacosBrand) {
+      const manifest = readValidMacosBrandManifest(target, spec);
+      if (
+        manifest
+        && await hashFile(executable) === manifest.sealedExecutableSha256
+        && (!spec.executableCodeSha256 || await hashCodeSlice(executable) === spec.executableCodeSha256)
+      ) {
+        return executable;
+      }
+      if (await hashFile(executable) === spec.executableSha256) {
+        await brandMacosChromiumApp(target, executable, spec, deps);
+        return executable;
+      }
+    } else if (await hashFile(executable) === spec.executableSha256) {
+      await prepareWindowsAccess(target, deps, platform);
+      return executable;
+    }
   }
 
   mkdirSync(root, { recursive: true });
@@ -443,8 +610,12 @@ async function install(spec: PinnedRuntime, root: string, deps: AliasmodeChromiu
     await renameWhenUnlocked(partial, archive);
     await (deps.extract ?? ((file, directory) => run(extractCommand(spec.url, file, directory, platform))))(archive, extracted);
     const runtime = spec.archiveRoot ? join(extracted, spec.archiveRoot) : extracted;
-    if (await hashFile(join(runtime, spec.executable)) !== spec.executableSha256) {
+    const extractedExecutable = join(runtime, spec.executable);
+    if (await hashFile(extractedExecutable) !== spec.executableSha256) {
       throw new Error(`${spec.label} archive contained an unexpected executable`);
+    }
+    if (needsMacosBrand) {
+      await brandMacosChromiumApp(runtime, extractedExecutable, spec, deps);
     }
     rmSync(target, { recursive: true, force: true });
     await renameWhenUnlocked(runtime, target);

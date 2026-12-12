@@ -72,11 +72,13 @@ import {
 } from "./firefox-fonts.ts";
 import { renameWhenUnlocked, windowsSystemTool } from "./browser-install.ts";
 import {
-  ALIASMODE_CHROMIUM_EXECUTABLE_SHA256,
+  ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
   ALIASMODE_CHROMIUM_HOST_SCALE,
   ALIASMODE_CHROMIUM_WEBRTC_IP,
   ALIASMODE_CHROMIUM_KEEP_ALIVE,
   ALIASMODE_CHROMIUM_WINDOW_LABEL,
+  aliasmodeChromiumArchive,
+  approvedAliasmodeChromiumSha256,
   chromiumComponentsDir,
   chromiumDeviceScale,
   cloakBrowserExecutableSha256,
@@ -84,6 +86,7 @@ import {
   ensureCloakBrowser,
   hostDisplayAvail,
   hostDisplayScale,
+  machoCodeSliceSha256,
   pruneBrowserRuntimes,
   shareChromiumComponents,
   supportsChromium155Host,
@@ -1422,7 +1425,7 @@ export class Launcher {
 
   /** Validate the deployment pin without reading the configured binary. */
   private approvedBinarySha256(engine: BinaryKind = "chromium"): string {
-    if (engine === "aliasmode") return ALIASMODE_CHROMIUM_EXECUTABLE_SHA256;
+    if (engine === "aliasmode") return approvedAliasmodeChromiumSha256(this.chromiumRuntimeRoot, this.hostPlatform);
     if (engine === "chromium" && this.downloadsCloakBrowser()) {
       return cloakBrowserExecutableSha256(this.hostPlatform, this.hostArch)!;
     }
@@ -1438,7 +1441,6 @@ export class Launcher {
 
   /** Hash and canonicalize the exact executable before every fresh generation. */
   private async verifyConfiguredBinary(forceHash = false, engine: BinaryKind = "chromium"): Promise<{ path: string; sha256: string }> {
-    const expected = this.approvedBinarySha256(engine);
     let binaryPath = engine === "firefox" ? this.firefoxBinaryPath : this.binaryPath;
     if (engine === "aliasmode") {
       try {
@@ -1455,6 +1457,7 @@ export class Launcher {
         throw new BrowserLaunchError("preflight", "cloakbrowser_download");
       }
     }
+    const expected = this.approvedBinarySha256(engine);
     if (this.unsafeDisableIdentityGates) return { path: binaryPath, sha256: expected };
     if (!binaryPath) throw new Error(`${engine} binary path is not configured`);
 
@@ -1497,6 +1500,22 @@ export class Launcher {
           throw new Error(
             `CloakBrowser kernel hash mismatch for ${path}: expected ${expected}, measured ${actual}; refusing to launch`,
           );
+        }
+        if (
+          engine === "aliasmode"
+          && this.hostPlatform === "darwin"
+          && expected !== aliasmodeChromiumArchive("darwin").executableSha256
+        ) {
+          return machoCodeSliceSha256(path).then((codeSlice) => {
+            if (codeSlice !== ALIASMODE_CHROMIUM_CODE_SLICE_SHA256) {
+              throw new Error(
+                `AliasMode Chromium Mach-O code slice mismatch for ${path}: expected ${ALIASMODE_CHROMIUM_CODE_SLICE_SHA256}, measured ${codeSlice}; refusing to launch`,
+              );
+            }
+            const verified = { key, path, sha256: actual };
+            this.verifiedBinaryCache = verified;
+            return verified;
+          });
         }
         const verified = { key, path, sha256: actual };
         this.verifiedBinaryCache = verified;
