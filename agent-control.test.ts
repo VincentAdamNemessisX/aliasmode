@@ -426,3 +426,37 @@ test("closing a profile whose launch row already vanished is idempotent", async 
   expect(closed.ok).toBe(true);
   expect(closed.result).toMatchObject({ profileId: "profile1", closed: true });
 });
+
+test("profiles.create and profiles.update reject undeclared preProxy fields instead of silently dropping them", async () => {
+  const h = harness();
+  const badInput = await h.session.enqueue(wire("profiles.create", {
+    input: {
+      name: "Bad",
+      proxy: { type: "http", host: "exit.example.com", port: "9098" },
+      preProxy: { type: "http", host: "pre.example.com", port: "9097" },
+    },
+  })) as any;
+  expect(badInput).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+  expect(badInput.error.message).toContain("preProxyMode");
+
+  const badNested = await h.session.enqueue(wire("profiles.create", {
+    input: {
+      name: "BadNested",
+      proxy: {
+        type: "http",
+        host: "exit.example.com",
+        port: "9098",
+        preProxy: { type: "http", host: "127.0.0.1", port: "9097" },
+      },
+    },
+  })) as any;
+  expect(badNested).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+  expect(badNested.error.message).toContain("preProxyMode");
+
+  const badUpdate = await h.session.enqueue(wire("profiles.update", {
+    profileId: "profile1",
+    preProxy: { type: "http", host: "pre.example.com", port: "9097" },
+  })) as any;
+  expect(badUpdate).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+  expect(badUpdate.error.message).toContain("preProxyMode");
+});

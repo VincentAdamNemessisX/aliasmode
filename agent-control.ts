@@ -83,6 +83,7 @@ type SafeProfile = {
   /** Redacted host:port or Mihomo node label, never credentials or unnamed server addresses. */
   proxy?: string | null;
   proxyMode?: "direct" | "local-clash" | "node";
+  preProxyMode?: "none" | "local-clash" | "node";
   running: boolean;
   engine?: "firefox";
   capabilities?: readonly string[];
@@ -196,6 +197,34 @@ export function parseAgentControlRequest(raw: string | Uint8Array): AgentControl
 
 export function validAgentAuthorization(header: string | null, nonce: string): boolean {
   return /^[a-f0-9]{64}$/.test(nonce) && header === `Bearer ${nonce}`;
+}
+
+const ALLOWED_CREATE_PARAMS = new Set([
+  "input", "temporary", "proxyFrom", "proxyMode", "proxyUri", "preProxyMode", "preProxyUri",
+]);
+const ALLOWED_CREATE_INPUT_FIELDS = new Set([
+  "name", "group", "platform", "engine", "chromiumRuntime", "screen", "proxy",
+]);
+const ALLOWED_INLINE_PROXY_FIELDS = new Set([
+  "type", "host", "port", "user", "pass",
+]);
+const ALLOWED_UPDATE_PARAMS = new Set([
+  "profileId", "set", "proxyFrom", "proxyMode", "proxyUri", "preProxyMode", "preProxyUri",
+]);
+
+function assertAllowedKeys(
+  value: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  context: string,
+): void {
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      const hint = key === "preProxy"
+        ? " (use top-level preProxyMode and preProxyUri)"
+        : "";
+      throw agentError("invalid_request", `unexpected field "${key}" in ${context}${hint}`);
+    }
+  }
 }
 
 function parseRemoteProxyUri(uri: string, fieldName: "proxyUri" | "preProxyUri"): ProxySpec {
@@ -420,6 +449,7 @@ export class AgentControlSession {
   }
 
   private async updateProfile(params: Record<string, unknown>) {
+    assertAllowedKeys(params, ALLOWED_UPDATE_PARAMS, "profiles.update");
     const profileId = stringParam(params, "profileId");
     const set = { ...object(params.set ?? {}) };
     const hasSetProxy = set.proxy !== undefined;
@@ -560,6 +590,11 @@ export class AgentControlSession {
         : profile.proxy.mode === "local-clash"
           ? "local-clash"
           : "node";
+      const preProxyMode: "none" | "local-clash" | "node" = !profile.proxy?.preProxy
+        ? "none"
+        : profile.proxy.preProxy.mode === "local-clash"
+          ? "local-clash"
+          : "node";
       const safeProxy = !profile.proxy
         ? null
         : profile.proxy.mode === "local-clash"
@@ -575,6 +610,7 @@ export class AgentControlSession {
         tags: profile.tags ?? [],
         proxy: safeProxy,
         proxyMode,
+        preProxyMode,
         // A stored launch row is not proof of life; only the launcher's fresh
         // proof is. Unproven rows report "uncertain" and expose no control port.
         running: status.running,
@@ -594,10 +630,15 @@ export class AgentControlSession {
   }
 
   private async createProfile(params: Record<string, unknown>): Promise<{ id: string; temporary: boolean }> {
+    assertAllowedKeys(params, ALLOWED_CREATE_PARAMS, "profiles.create");
     const input = { ...object(params.input ?? {}) };
+    assertAllowedKeys(input, ALLOWED_CREATE_INPUT_FIELDS, "profiles.create input");
     const temporary = params.temporary === true;
     if (input.proxy !== undefined && input.proxy !== null && (typeof input.proxy !== "object" || Array.isArray(input.proxy))) {
       throw agentError("invalid_request", "proxy must be a proxy object (use proxyUri for Mihomo share URIs)");
+    }
+    if (input.proxy && typeof input.proxy === "object") {
+      assertAllowedKeys(input.proxy as Record<string, unknown>, ALLOWED_INLINE_PROXY_FIELDS, "profiles.create proxy");
     }
     const hasInlineProxy = input.proxy !== undefined && input.proxy !== null
       && Object.keys(input.proxy as Record<string, unknown>).length > 0;

@@ -21,6 +21,14 @@ import { resolveRuntimeProxy, shouldRouteNodesViaMihomo } from "./local-network.
 import { isForbiddenRemoteServerHost, isLoopbackServerHost, isPrivateOrReservedHost, isTunFakeIp } from "./mihomo-uri.ts";
 import { isMihomoProxy } from "./proxy.ts";
 import { resolvePublicIpsViaDoh, startMihomoRelay, type MihomoRelayOptions } from "./mihomo-runtime.ts";
+import {
+  PROXY_AUTH_CIRCUIT_OPEN_RESPONSE,
+  PROXY_AUTH_FAILED_RESPONSE,
+  ProxyAuthCircuitBreaker,
+  isHttpAuthFailureStatus,
+  isSocks5AuthFailureError,
+  type ProxyAuthBreakerOptions,
+} from "./proxy-auth-breaker.ts";
 import type { ProxySpec } from "./types.ts";
 
 export interface UpstreamProxy {
@@ -43,6 +51,8 @@ export interface RelayOptions {
    *  manager restart, since the running browser's `--proxy-server` still points at the old port. */
   port?: number;
   log?: (msg: string) => void;
+  /** Optional circuit-breaker overrides for upstream 407 / SOCKS5 auth failures. */
+  authBreaker?: Omit<ProxyAuthBreakerOptions, "log">;
 }
 
 const MAX_HEAD = 64 * 1024; // cap a request/response head so a never-terminating head can't grow unbounded
@@ -133,7 +143,12 @@ export function startProxyRelay(up: UpstreamProxy, opts: RelayOptions = {}): Pro
     socket.once("close", () => sockets.delete(socket));
     return socket;
   };
-  const server = net.createServer((client) => handleClient(track(client), up, auth, log, track));
+  const severActiveSockets = () => {
+    for (const socket of sockets) socket.destroy();
+    sockets.clear();
+  };
+  const breaker = new ProxyAuthCircuitBreaker({ ...opts.authBreaker, log });
+  const server = net.createServer((client) => handleClient(track(client), up, auth, log, track, breaker, severActiveSockets));
   server.on("error", (e) => log(`proxy relay server error: ${e.message}`));
   return new Promise((resolve, reject) => {
     const onErr = (e: Error) => reject(e);
@@ -163,6 +178,8 @@ function handleClient(
   auth: string | null,
   log: (m: string) => void,
   track: TrackSocket,
+  breaker: ProxyAuthCircuitBreaker,
+  severActiveSockets: () => void,
 ): void {
   client.on("error", () => client.destroy());
   let buf = Buffer.alloc(0);
@@ -174,12 +191,20 @@ function handleClient(
       return;
     }
     client.removeListener("data", onData);
+    const permit = breaker.tryAcquire();
+    if (!permit.allowed) {
+      client.end(PROXY_AUTH_CIRCUIT_OPEN_RESPONSE);
+      return;
+    }
     const head = buf.subarray(0, headEnd + 4).toString("latin1");
     const rest = buf.subarray(headEnd + 4); // bytes already past the head (a plain-HTTP body, usually empty)
     const pending = createPendingClientBuffer(client, rest);
     const firstLine = head.split("\r\n")[0] ?? "";
-    if (/^CONNECT\s/i.test(firstLine)) connectTunnel(client, up, auth, firstLine, pending, log, track);
-    else plainHttp(client, up, auth, head, pending, log, track);
+    if (/^CONNECT\s/i.test(firstLine)) {
+      connectTunnel(client, up, auth, firstLine, pending, log, track, breaker, permit.probe, severActiveSockets);
+    } else {
+      plainHttp(client, up, auth, head, pending, log, track, breaker, permit.probe, severActiveSockets);
+    }
   };
   client.on("data", onData);
 }
@@ -278,30 +303,40 @@ function connectTunnel(
   pending: PendingClientBuffer,
   log: (m: string) => void,
   track: TrackSocket,
+  breaker: ProxyAuthCircuitBreaker,
+  isProbe: boolean,
+  severActiveSockets: () => void,
 ): void {
   const target = firstLine.split(/\s+/)[1] ?? ""; // "host:port"
   if (up.type === "socks5") {
-    void connectSocksTunnel(client, up, target, pending, log, track);
+    void connectSocksTunnel(client, up, target, pending, log, track, breaker, isProbe, severActiveSockets);
     return;
   }
+  let settled = false;
+  const finishWithoutOutcome = () => {
+    if (settled) return;
+    settled = true;
+    if (isProbe) breaker.releaseProbeWithoutOutcome();
+  };
   void (async () => {
     let resolvedTarget: ValidatedUpstreamTarget;
     try {
       resolvedTarget = await resolveSafeUpstreamTarget(up.host);
     } catch (e) {
+      finishWithoutOutcome();
       log(`upstream CONNECT error for ${target}: ${e instanceof Error ? e.message : e}`);
       pending.cancel();
       client.destroy();
       return;
     }
-    if (client.destroyed) { pending.cancel(); return; }
+    if (client.destroyed) { finishWithoutOutcome(); pending.cancel(); return; }
     const upSock = track(connectValidatedUpstream(resolvedTarget, up.port));
-    upSock.on("error", (e) => { log(`upstream CONNECT error for ${target}: ${e.message}`); client.destroy(); });
-    client.on("error", () => upSock.destroy());
+    upSock.on("error", (e) => { finishWithoutOutcome(); log(`upstream CONNECT error for ${target}: ${e.message}`); client.destroy(); });
+    client.on("error", () => { finishWithoutOutcome(); upSock.destroy(); });
     // In particular, cover a browser abandoning CONNECT before the upstream has
     // replied: the streams are not piped yet, so normal pipe end-propagation does
     // not exist and the upstream socket otherwise survives the client.
-    client.once("close", () => upSock.destroy());
+    client.once("close", () => { finishWithoutOutcome(); upSock.destroy(); });
     upSock.on("connect", () => {
       const headers = [
         `CONNECT ${target} HTTP/1.1`,
@@ -317,17 +352,35 @@ function connectTunnel(
       rbuf = Buffer.concat([rbuf, chunk]);
       const end = rbuf.indexOf("\r\n\r\n");
       if (end === -1) {
-        if (rbuf.length > MAX_HEAD) { client.destroy(); upSock.destroy(); }
+        if (rbuf.length > MAX_HEAD) { finishWithoutOutcome(); client.destroy(); upSock.destroy(); }
         return;
       }
       upSock.removeListener("data", onUpData);
       const status = (rbuf.subarray(0, end).toString("latin1").split("\r\n")[0] ?? "");
       if (!/\s2\d\d\s/.test(status)) { // not 2xx (e.g. 407) → auth/connect failed
+        settled = true;
+        if (isHttpAuthFailureStatus(status)) {
+          const alreadyOpen = breaker.isOpen();
+          const tripped = breaker.recordAuthFailure("http_407");
+          if (!alreadyOpen && !tripped) log(`upstream refused CONNECT ${target}: ${status}`);
+          pending.cancel();
+          upSock.destroy();
+          client.end(tripped ? PROXY_AUTH_CIRCUIT_OPEN_RESPONSE : PROXY_AUTH_FAILED_RESPONSE);
+          if (tripped) {
+            // Sever other active keep-alive sockets after flushing this client's 502.
+            client.once("close", severActiveSockets);
+          }
+          return;
+        }
+        if (isProbe) breaker.releaseProbeWithoutOutcome();
         log(`upstream refused CONNECT ${target}: ${status}`);
+        pending.cancel();
         client.destroy();
         upSock.destroy();
         return;
       }
+      settled = true;
+      breaker.recordSuccess();
       client.write("HTTP/1.1 200 Connection established\r\n\r\n");
       const extra = rbuf.subarray(end + 4); // any tunnel bytes that arrived with the response
       if (extra.length) client.write(extra);
@@ -335,7 +388,7 @@ function connectTunnel(
       pending.flushAndPipe(upSock);
     };
     upSock.on("data", onUpData);
-    upSock.on("close", () => client.destroy());
+    upSock.on("close", () => { finishWithoutOutcome(); client.destroy(); });
   })();
 }
 
@@ -371,6 +424,9 @@ async function connectSocksTunnel(
   pending: PendingClientBuffer,
   log: (m: string) => void,
   track: TrackSocket,
+  breaker: ProxyAuthCircuitBreaker,
+  isProbe: boolean,
+  severActiveSockets: () => void,
 ): Promise<void> {
   let upSock: net.Socket | undefined;
   try {
@@ -378,7 +434,7 @@ async function connectSocksTunnel(
     client.once("close", () => upSock?.destroy());
     client.on("error", () => upSock?.destroy());
     const resolvedTarget = await resolveSafeUpstreamTarget(up.host);
-    if (client.destroyed) { pending.cancel(); return; }
+    if (client.destroyed) { if (isProbe) breaker.releaseProbeWithoutOutcome(); pending.cancel(); return; }
     upSock = await openSocks5Tunnel(
       socksSpec(up),
       destination.host,
@@ -388,10 +444,12 @@ async function connectSocksTunnel(
       () => connectValidatedUpstream(resolvedTarget, up.port),
     );
     if (client.destroyed) {
+      if (isProbe) breaker.releaseProbeWithoutOutcome();
       pending.cancel();
       upSock.destroy();
       return;
     }
+    breaker.recordSuccess();
     upSock.on("error", (error) => {
       log(`SOCKS5 tunnel error for ${target}: ${error.message}`);
       client.destroy();
@@ -401,9 +459,20 @@ async function connectSocksTunnel(
     upSock.pipe(client);
     pending.flushAndPipe(upSock);
   } catch (error) {
-    log(`SOCKS5 CONNECT failed for ${target}: ${error instanceof Error ? error.message : error}`);
     pending.cancel();
     upSock?.destroy();
+    if (isSocks5AuthFailureError(error)) {
+      const alreadyOpen = breaker.isOpen();
+      const tripped = breaker.recordAuthFailure("socks5_auth");
+      if (!alreadyOpen && !tripped) {
+        log(`SOCKS5 CONNECT failed for ${target}: ${error instanceof Error ? error.message : error}`);
+      }
+      client.end(tripped ? PROXY_AUTH_CIRCUIT_OPEN_RESPONSE : PROXY_AUTH_FAILED_RESPONSE);
+      if (tripped) client.once("close", severActiveSockets);
+      return;
+    }
+    if (isProbe) breaker.releaseProbeWithoutOutcome();
+    log(`SOCKS5 CONNECT failed for ${target}: ${error instanceof Error ? error.message : error}`);
     client.destroy();
   }
 }
@@ -418,9 +487,12 @@ function plainHttp(
   pending: PendingClientBuffer,
   log: (m: string) => void,
   track: TrackSocket,
+  breaker: ProxyAuthCircuitBreaker,
+  isProbe: boolean,
+  severActiveSockets: () => void,
 ): void {
   if (up.type === "socks5") {
-    void plainHttpViaSocks(client, up, head, pending, log, track);
+    void plainHttpViaSocks(client, up, head, pending, log, track, breaker, isProbe, severActiveSockets);
     return;
   }
   const lines = head.split("\r\n");
@@ -438,26 +510,59 @@ function plainHttp(
     "",
   ].join("\r\n");
 
+  let settled = false;
+  const finishWithoutOutcome = () => {
+    if (settled) return;
+    settled = true;
+    if (isProbe) breaker.releaseProbeWithoutOutcome();
+  };
+
   void (async () => {
     let resolvedTarget: ValidatedUpstreamTarget;
     try {
       resolvedTarget = await resolveSafeUpstreamTarget(up.host);
     } catch (e) {
+      finishWithoutOutcome();
       log(`upstream HTTP error: ${e instanceof Error ? e.message : e}`);
       client.destroy();
       return;
     }
-    if (client.destroyed) { pending.cancel(); return; }
+    if (client.destroyed) { finishWithoutOutcome(); pending.cancel(); return; }
     const upSock = track(connectValidatedUpstream(resolvedTarget, up.port));
-    upSock.on("error", (e) => { log(`upstream HTTP error: ${e.message}`); pending.cancel(); client.destroy(); });
-    client.on("error", () => upSock.destroy());
-    client.once("close", () => upSock.destroy());
+    upSock.on("error", (e) => { finishWithoutOutcome(); log(`upstream HTTP error: ${e.message}`); pending.cancel(); client.destroy(); });
+    client.on("error", () => { finishWithoutOutcome(); upSock.destroy(); });
+    client.once("close", () => { finishWithoutOutcome(); upSock.destroy(); });
+    let rbuf = Buffer.alloc(0);
+    const onUpData = (chunk: Buffer) => {
+      rbuf = Buffer.concat([rbuf, chunk]);
+      const lineEnd = rbuf.indexOf("\r\n");
+      if (lineEnd === -1) {
+        if (rbuf.length > MAX_HEAD) { finishWithoutOutcome(); client.destroy(); upSock.destroy(); }
+        return;
+      }
+      upSock.removeListener("data", onUpData);
+      const status = rbuf.subarray(0, lineEnd).toString("latin1");
+      settled = true;
+      if (isHttpAuthFailureStatus(status)) {
+        const alreadyOpen = breaker.isOpen();
+        const tripped = breaker.recordAuthFailure("http_407");
+        if (!alreadyOpen && !tripped) log(`upstream refused HTTP request: ${status}`);
+        pending.cancel();
+        upSock.destroy();
+        client.end(tripped ? PROXY_AUTH_CIRCUIT_OPEN_RESPONSE : PROXY_AUTH_FAILED_RESPONSE);
+        if (tripped) client.once("close", severActiveSockets);
+        return;
+      }
+      breaker.recordSuccess();
+      client.write(rbuf);
+      upSock.pipe(client);
+    };
+    upSock.on("data", onUpData);
     upSock.on("connect", () => {
       upSock.write(rebuilt);
-      upSock.pipe(client);
       pending.flushAndPipe(upSock);
     });
-    upSock.on("close", () => client.destroy());
+    upSock.on("close", () => { finishWithoutOutcome(); client.destroy(); });
   })();
 }
 
@@ -468,6 +573,9 @@ async function plainHttpViaSocks(
   pending: PendingClientBuffer,
   log: (m: string) => void,
   track: TrackSocket,
+  breaker: ProxyAuthCircuitBreaker,
+  isProbe: boolean,
+  severActiveSockets: () => void,
 ): Promise<void> {
   let upSock: net.Socket | undefined;
   try {
@@ -498,7 +606,7 @@ async function plainHttpViaSocks(
     client.once("close", () => upSock?.destroy());
     client.on("error", () => upSock?.destroy());
     const resolvedTarget = await resolveSafeUpstreamTarget(up.host);
-    if (client.destroyed) return;
+    if (client.destroyed) { if (isProbe) breaker.releaseProbeWithoutOutcome(); return; }
     upSock = await openSocks5Tunnel(
       socksSpec(up),
       destination.host,
@@ -508,9 +616,11 @@ async function plainHttpViaSocks(
       () => connectValidatedUpstream(resolvedTarget, up.port),
     );
     if (client.destroyed) {
+      if (isProbe) breaker.releaseProbeWithoutOutcome();
       upSock.destroy();
       return;
     }
+    breaker.recordSuccess();
     upSock.on("error", (error) => {
       log(`SOCKS5 HTTP tunnel error: ${error.message}`);
       client.destroy();
@@ -520,9 +630,20 @@ async function plainHttpViaSocks(
     upSock.pipe(client);
     pending.flushAndPipe(upSock);
   } catch (error) {
-    log(`SOCKS5 HTTP request failed: ${error instanceof Error ? error.message : error}`);
     pending.cancel();
     upSock?.destroy();
+    if (isSocks5AuthFailureError(error)) {
+      const alreadyOpen = breaker.isOpen();
+      const tripped = breaker.recordAuthFailure("socks5_auth");
+      if (!alreadyOpen && !tripped) {
+        log(`SOCKS5 HTTP request failed: ${error instanceof Error ? error.message : error}`);
+      }
+      client.end(tripped ? PROXY_AUTH_CIRCUIT_OPEN_RESPONSE : PROXY_AUTH_FAILED_RESPONSE);
+      if (tripped) client.once("close", severActiveSockets);
+      return;
+    }
+    if (isProbe) breaker.releaseProbeWithoutOutcome();
+    log(`SOCKS5 HTTP request failed: ${error instanceof Error ? error.message : error}`);
     client.destroy();
   }
 }
