@@ -1,7 +1,10 @@
 import type { LifecycleAdmissionController } from "./lifecycle-admission.ts";
+import { createHash } from "node:crypto";
 import { closeAllMihomoRelays } from "./mihomo-runtime.ts";
 
 export const DESKTOP_PROTOCOL = "aliasmode-desktop-v1";
+export const DESKTOP_SHUTDOWN_TIMEOUT_MS = 60_000;
+export const DESKTOP_STOP_TIMEOUT_MS = 15_000;
 const NONCE_RE = /^[a-f0-9]{64}$/;
 
 export interface DesktopHealthMetadata {
@@ -40,7 +43,19 @@ export interface ManagedDesktopRuntimeOptions {
   launcher: ManagedLauncher;
   stopInbox?: () => void | Promise<void>;
   wait?: (ms: number) => Promise<void>;
+  /** Whole-shutdown budget. A hung browser teardown must not hold Quit for minutes. */
   shutdownTimeoutMs?: number;
+  /** Per-browser budget inside shutdown; unconfirmed browsers are counted, not fatal. */
+  stopTimeoutMs?: number;
+}
+
+export interface DesktopShutdownSummary {
+  /** Launches whose teardown could not be confirmed within the budget. */
+  unconfirmed: number;
+}
+
+function shortProfileHash(profileId: string): string {
+  return createHash("sha256").update(profileId).digest("hex").slice(0, 8);
 }
 
 export function agentControlNonce(
@@ -108,16 +123,16 @@ async function stopServers(servers: ManagedServer[]): Promise<void> {
 }
 
 export class ManagedDesktopRuntime {
-  private shutdownInFlight: Promise<void> | null = null;
+  private shutdownInFlight: Promise<DesktopShutdownSummary> | null = null;
 
   constructor(private readonly options: ManagedDesktopRuntimeOptions) {}
 
-  shutdown(): Promise<void> {
+  shutdown(): Promise<DesktopShutdownSummary> {
     if (!this.shutdownInFlight) this.shutdownInFlight = this.runShutdown();
     return this.shutdownInFlight;
   }
 
-  private async runShutdown(): Promise<void> {
+  private async runShutdown(): Promise<DesktopShutdownSummary> {
     const {
       server,
       automationServer,
@@ -126,10 +141,17 @@ export class ManagedDesktopRuntime {
       launcher,
       stopInbox = () => {},
       wait = (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
-      shutdownTimeoutMs = 7 * 60_000,
+      shutdownTimeoutMs = DESKTOP_SHUTDOWN_TIMEOUT_MS,
+      stopTimeoutMs = DESKTOP_STOP_TIMEOUT_MS,
     } = this.options;
 
     const deadline = Date.now() + shutdownTimeoutMs;
+    const failed = new Set<string>();
+    const markUnconfirmed = (profileId: string) => {
+      if (failed.has(profileId)) return;
+      failed.add(profileId);
+      console.error(`shutdown_stop_unconfirmed profile=${shortProfileHash(profileId)}`);
+    };
     let failure: unknown;
     try {
       await beforeDeadline(stopServers([
@@ -147,19 +169,27 @@ export class ManagedDesktopRuntime {
         await wait(25);
       }
 
-      const failed: string[] = [];
+      // Normal Quit closes every browser. A browser whose teardown cannot be
+      // confirmed (stopped/unresponsive owner) must not hold the whole shutdown:
+      // bound each stop, log it, and report the count in shutdown-complete.
       for (const { profileId } of store.listLaunches()) {
+        const stopDeadline = Math.min(deadline, Date.now() + stopTimeoutMs);
+        let confirmed = false;
         try {
-          if (await beforeDeadline(launcher.stop(profileId), deadline) !== true) failed.push(profileId);
+          confirmed = await beforeDeadline(launcher.stop(profileId), stopDeadline) === true;
         } catch {
-          failed.push(profileId);
+          confirmed = false;
         }
+        if (!confirmed) markUnconfirmed(profileId);
       }
-      if (failed.length) {
-        throw new Error(`browser teardown was not confirmed for ${failed.length} profile(s)`);
-      }
+      return { unconfirmed: failed.size };
     } catch (error) {
       failure ??= error;
+      if (isDeadlineError(error)) {
+        try {
+          for (const { profileId } of store.listLaunches()) markUnconfirmed(profileId);
+        } catch {}
+      }
     } finally {
       closeAllMihomoRelays(true);
       try {
@@ -169,6 +199,18 @@ export class ManagedDesktopRuntime {
       }
     }
 
-    if (failure) throw failure;
+    if (failure && !isDeadlineError(failure)) {
+      throw failure;
+    }
+    // An expired deadline still resolves: every remaining browser is counted as
+    // unconfirmed and logged, and the supervisor must see a shutdown-complete event.
+    return { unconfirmed: failed.size };
   }
+}
+
+function isDeadlineError(error: unknown): boolean {
+  return error instanceof Error && (
+    error.message === "desktop shutdown deadline expired"
+    || error.message === "lifecycle requests did not settle before desktop shutdown"
+  );
 }

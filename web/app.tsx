@@ -1334,6 +1334,34 @@ function App() {
     }
   };
 
+  const closeOne = async (profile: UiProfile) => {
+    const closingMsg = t("Closing {name}…", { name: profile.name });
+    setActionErr(null);
+    setNotice(closingMsg);
+    setBusy((b) => ({ ...b, [profile.id]: true }));
+    try {
+      const r = await closeProfile(profile.id);
+      await load();
+      if (r && r.ok === false) {
+        setNotice((cur) => (cur === closingMsg ? null : cur));
+        setActionErr(r.error || t("Browser teardown could not be confirmed"));
+      } else if (r && r.reclaimed) {
+        flash(t("{name}: unconfirmed state cleared; browser force-closed", { name: profile.name }));
+      } else if (r && r.warning) {
+        setNotice((cur) => (cur === closingMsg ? null : cur));
+        setActionErr(r.warning);
+      } else {
+        flash(t("Closed {name}", { name: profile.name }));
+      }
+    } catch (e) {
+      await load().catch(() => {});
+      setNotice((cur) => (cur === closingMsg ? null : cur));
+      setActionErr(String(e));
+    } finally {
+      setBusy((b) => ({ ...b, [profile.id]: false }));
+    }
+  };
+
   const openLabel = (profile: UiProfile) => {
     if (!busy[profile.id]) return t("Open");
     const waiting = profileDownloads(profile, runtimeDownloads);
@@ -2061,7 +2089,41 @@ function App() {
     if (issues.length > 0) setActionErr(issues.join("; "));
   };
   const openSelected = () => bulkRun(openProfile, (p) => !p.running && !p.mobilePersona);
-  const closeSelected = () => bulkRun(closeProfile, (p) => p.running);
+  const closeSelected = async () => {
+    const ids = [...selected].filter((id) => {
+      const p = profiles.find((x) => x.id === id);
+      return !!p && (p.running || p.state === "uncertain");
+    });
+    if (!ids.length) return;
+    const closingMsg = t("Closing…");
+    setActionErr(null);
+    setNotice(closingMsg);
+    setBusy((b) => { const n = { ...b }; ids.forEach((id) => (n[id] = true)); return n; });
+    const issues: string[] = [];
+    let reclaimedCount = 0;
+    await runPool(ids, 4, async (id) => {
+      try {
+        const r = await closeProfile(id);
+        if (r?.ok === false) issues.push(`${id}: ${r.error || "action failed"}`);
+        else {
+          if (r?.reclaimed) reclaimedCount += 1;
+          if (r?.warning) issues.push(`${id}: ${r.warning}`);
+        }
+      } catch (error) {
+        issues.push(`${id}: ${String(error)}`);
+      }
+    });
+    await load();
+    setBusy((b) => { const n = { ...b }; ids.forEach((id) => delete n[id]); return n; });
+    if (issues.length > 0) {
+      setNotice((cur) => (cur === closingMsg ? null : cur));
+      setActionErr(issues.join("; "));
+    } else if (reclaimedCount > 0) {
+      flash(t("Unconfirmed state cleared; browser force-closed"));
+    } else {
+      setNotice((cur) => (cur === closingMsg ? null : cur));
+    }
+  };
   const convertSelectedMobile = async () => {
     const ids = [...selected].filter((id) => profiles.find((p) => p.id === id)?.mobilePersona);
     if (!ids.length) return;
@@ -2747,8 +2809,8 @@ function App() {
                               disabled={busy[p.id]}
                               onClick={() => act(p.id, (id) => checkFingerprint(id, fingerprintPage))}
                             ><Icon name="fingerprint" className="sm" /></button>)}
-                            <button className="btn sm solid-danger" aria-label={`Close ${p.name}`} disabled={busy[p.id]} onClick={() => act(p.id, closeProfile)}>
-                              <Icon name="power" className="sm" />{uncertain ? t("Reclaim") : t("Close")}
+                            <button className="btn sm solid-danger" aria-label={`Close ${p.name}`} disabled={busy[p.id]} onClick={() => closeOne(p)}>
+                              <Icon name="power" className="sm" />{busy[p.id] ? t("Closing…") : uncertain ? t("Reclaim") : t("Close")}
                             </button>
                           </>
                         ) : p.mobilePersona ? (

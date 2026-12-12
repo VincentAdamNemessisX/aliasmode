@@ -3122,13 +3122,13 @@ export class Launcher {
     }
   }
 
-  private async firefoxStatus(launch: LaunchInfo): Promise<{
+  private async firefoxStatus(launch: LaunchInfo, timeoutMs = 800): Promise<{
     generation: string; directory: string; executablePath: string;
     browserPid: number; pid: number; profileId: string;
     hasPages: boolean; pageTargets: Array<{ id: string; url: string }>;
   }> {
     if (!launch.firefoxOwner) throw new Error("Firefox owner is missing");
-    const status = await this.firefoxRuntime.call<any>(launch.firefoxOwner, "status", {}, { timeoutMs: 800 });
+    const status = await this.firefoxRuntime.call<any>(launch.firefoxOwner, "status", {}, { timeoutMs });
     if (status.generation !== launch.firefoxOwner.generation || status.profileId !== launch.profileId
       || status.directory !== launch.userDataDir || status.executablePath !== launch.binaryPath
       || !Number.isInteger(status.browserPid) || status.browserPid <= 0
@@ -3172,8 +3172,9 @@ export class Launcher {
     launch: LaunchInfo,
     proc = this.procs.get(profileId),
     scanEvenWhenCdpAlive = false,
+    probeTimeoutMs?: number,
   ): Promise<LaunchLiveness> {
-    const cdpWs = await this.probeLaunchCdp(launch);
+    const cdpWs = await this.probeLaunchCdp(launch, probeTimeoutMs);
     const cdpAlive = cdpWs !== null;
     if (launch.engine === "firefox") {
       const processes = await this.firefoxProcesses(launch);
@@ -3869,8 +3870,12 @@ export class Launcher {
     }
     if (launch && !this.launchGenerationMatches(profileId, launch)) return false;
     const proc = this.procs.get(profileId);
+    // An unprovable launch gets a short probe + graceful window: an owner that
+    // stopped answering must not hold Close for the full timeout before exact
+    // force-kill runs.
+    const isUncertain = this.launchSnapshot(profileId).state === "uncertain";
     const initial = launch
-      ? await this.inspectLaunchLiveness(profileId, launch, proc, true)
+      ? await this.inspectLaunchLiveness(profileId, launch, proc, true, isUncertain ? 300 : undefined)
       : null;
     let teardownConfirmed = !launch && !proc;
     const requiresLinuxProof = this.hostPlatform === "linux" && !!this.readProcessSnapshotFn;
@@ -3897,12 +3902,17 @@ export class Launcher {
         initial.process === "alive" || (launch?.engine === "firefox" && !!launch.firefoxOwner)
       );
       const hasLinuxTreeProof = !requiresLinuxProof || !!linuxProof;
+      const gracefulMs = isUncertain
+        ? Math.min(this.gracefulStopMs, 2_000)
+        : this.gracefulStopMs;
+      let attemptedGraceful = false;
       if (wasAlive && hasLinuxTreeProof && launch?.ws) {
+        attemptedGraceful = true;
         if (!this.launchGenerationMatches(profileId, launch)) return false;
         try {
           const closed = launch.engine === "firefox" && launch.firefoxOwner
-            ? await this.firefoxRuntime.close(launch.firefoxOwner, { timeoutMs: this.gracefulStopMs }).then(() => true)
-            : await this.browserCloseFn(launch.ws, this.gracefulStopMs);
+            ? await this.firefoxRuntime.close(launch.firefoxOwner, { timeoutMs: gracefulMs }).then(() => true)
+            : await this.browserCloseFn(launch.ws, gracefulMs);
           if (closed) {
             if (await this.confirmLaunchStopped(profileId, launch, linuxProof ?? undefined, true)) {
               if (this.forgetLaunch(profileId, launch)) return true;
@@ -3940,7 +3950,12 @@ export class Launcher {
         // Force an exact ownership scan here even when CDP answers. Persisted
         // signal-0 alone is unsafe: that PID may belong to an unrelated process
         // after OS recycling. This applies to retained in-memory handles too.
-        const forceState = await this.inspectLaunchLiveness(profileId, launch, proc, true);
+        // When graceful close was skipped, `initial` already performed the exact
+        // scan with scanEvenWhenCdpAlive=true; reuse it to avoid a duplicate
+        // unresponsive probe timeout.
+        const forceState = attemptedGraceful || !initial
+          ? await this.inspectLaunchLiveness(profileId, launch, proc, true, isUncertain ? 300 : undefined)
+          : initial;
         if (forceState.process === "alive") {
           if (requiresLinuxProof) {
             linuxProof ||= await this.prepareLinuxTermination(profileId, launch);
@@ -4453,9 +4468,9 @@ export class Launcher {
     }
   }
 
-  private async probeLaunchCdp(launch: LaunchInfo): Promise<string | null> {
+  private async probeLaunchCdp(launch: LaunchInfo, timeoutMs?: number): Promise<string | null> {
     if (launch.engine === "firefox") {
-      try { await this.firefoxStatus(launch); return launch.ws; } catch { return null; }
+      try { await this.firefoxStatus(launch, timeoutMs); return launch.ws; } catch { return null; }
     }
     try {
       const res = await this.fetchFn(`http://127.0.0.1:${launch.debugPort}/json/version`);
