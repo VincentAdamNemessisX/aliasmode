@@ -6171,3 +6171,116 @@ test("Chromium 155 beta is refused on unsupported hosts before any download", as
   expect(downloads).toBe(0);
   store.close();
 });
+
+test("macOS branded AliasMode Chromium dual-verifies full-file SHA-256 and Mach-O code slice in one read, rejects forged manifest+binary, and preserves legacy unbranded survivors", async () => {
+  const { createHash } = await import("node:crypto");
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { dirname, join } = await import("node:path");
+  const {
+    ALIASMODE_CHROMIUM_BRAND_MANIFEST,
+    ALIASMODE_CHROMIUM_BRAND_NAME,
+    ALIASMODE_CHROMIUM_BUNDLE_ID,
+    ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
+    aliasmodeChromiumArchive,
+    aliasmodeChromiumExecutable,
+    machoCodeSliceSha256FromBuffer,
+  } = await import("./aliasmode-chromium.ts");
+
+  const makeMacho = (codeByte: number) => {
+    const headerSize = 32;
+    const segCmdSize = 72;
+    const sigCmdSize = 16;
+    const sizeofcmds = segCmdSize + sigCmdSize;
+    const code = Buffer.alloc(64, codeByte);
+    const sig = Buffer.from([1, 2, 3, 4]);
+    const dataoff = headerSize + sizeofcmds + code.length;
+    const buf = Buffer.alloc(dataoff + sig.length);
+    buf.writeUInt32LE(0xfeedfacf, 0);
+    buf.writeUInt32LE(2, 16);
+    buf.writeUInt32LE(sizeofcmds, 20);
+    buf.writeUInt32LE(0x19, headerSize);
+    buf.writeUInt32LE(segCmdSize, headerSize + 4);
+    buf.write("__LINKEDIT", headerSize + 8, "ascii");
+    buf.writeBigUInt64LE(4096n, headerSize + 32);
+    buf.writeBigUInt64LE(BigInt(sig.length), headerSize + 48);
+    const sigOff = headerSize + segCmdSize;
+    buf.writeUInt32LE(0x1d, sigOff);
+    buf.writeUInt32LE(sigCmdSize, sigOff + 4);
+    buf.writeUInt32LE(dataoff, sigOff + 8);
+    buf.writeUInt32LE(sig.length, sigOff + 12);
+    code.copy(buf, headerSize + sizeofcmds);
+    sig.copy(buf, dataoff);
+    return buf;
+  };
+
+  const runtimes = mkdtempSync(join(tmpdir(), "aliasmode-dualverify-"));
+  const mac = aliasmodeChromiumArchive("darwin");
+  const brandedExec = aliasmodeChromiumExecutable(runtimes, "darwin");
+  const brandedDir = join(runtimes, "chromium-155.0.8059.85-aliasmode.5-branded");
+  mkdirSync(dirname(brandedExec), { recursive: true });
+  const goodBin = makeMacho(0x55);
+  writeFileSync(brandedExec, goodBin);
+  const sealedSha = createHash("sha256").update(goodBin).digest("hex");
+  const syntheticSlice = machoCodeSliceSha256FromBuffer(goodBin, "goodBin");
+  writeFileSync(join(brandedDir, ALIASMODE_CHROMIUM_BRAND_MANIFEST), JSON.stringify({
+    version: 1,
+    displayName: ALIASMODE_CHROMIUM_BRAND_NAME,
+    bundleIdentifier: ALIASMODE_CHROMIUM_BUNDLE_ID,
+    sourceExecutableSha256: mac.executableSha256,
+    codeSliceSha256: ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
+    sealedExecutableSha256: sealedSha,
+  }));
+
+  // 1) Positive: single-read dual verification succeeds when both sealed SHA-256 and Mach-O code slice match.
+  const store = new ProfileStore(":memory:");
+  const logs: string[] = [];
+  const goodLauncher = new ProductionLauncher({
+    store,
+    dataRoot: testDataRoot(store),
+    hostPlatform: "darwin",
+    hostArch: "arm64",
+    chromiumRuntimeRoot: runtimes,
+    ensureAliasmodeChromium: async () => brandedExec,
+    expectedAliasmodeCodeSliceSha256: syntheticSlice,
+    log: (m) => logs.push(m),
+  });
+  const verified = await (goodLauncher as any).verifyConfiguredBinary(true, "aliasmode");
+  expect(verified.sha256).toBe(sealedSha);
+
+  // 2) Negative: forged manifest + tampered Mach-O binary matching sealedExecutableSha256 is rejected by hardcoded code-slice pin.
+  const badLogs: string[] = [];
+  const badLauncher = new ProductionLauncher({
+    store,
+    dataRoot: testDataRoot(store),
+    hostPlatform: "darwin",
+    hostArch: "arm64",
+    chromiumRuntimeRoot: runtimes,
+    ensureAliasmodeChromium: async () => brandedExec,
+    log: (m) => badLogs.push(m),
+  });
+  await expect((badLauncher as any).verifyConfiguredBinary(true, "aliasmode")).rejects.toThrow("Mach-O code slice mismatch");
+  expect(badLogs.some((l) => l.includes("binary_verification failed engine=aliasmode reason=macho_code_slice_mismatch"))).toBe(true);
+
+  // 3) Survivor continuity: a live survivor launched from the legacy unbranded dir stays approved even while -branded exists beside it.
+  const legacyExec = join(runtimes, "chromium-155.0.8059.85-aliasmode.5", "Chromium.app", "Contents", "MacOS", "Chromium");
+  mkdirSync(dirname(legacyExec), { recursive: true });
+  writeFileSync(legacyExec, "legacy");
+  const legacyLaunch = {
+    profileId: "surv1",
+    engine: "chromium" as const,
+    pid: 12345,
+    debugPort: 9333,
+    ws: "ws://127.0.0.1:9333/devtools/browser/surv",
+    startedAt: Date.now(),
+    binaryPath: legacyExec,
+    binarySha256: mac.executableSha256,
+    userDataDir: join(runtimes, "ud"),
+    headless: false,
+  };
+  expect((goodLauncher as any).approvedBinarySha256("aliasmode", legacyLaunch)).toBe(mac.executableSha256);
+  // While a fresh launch (no existingLaunch) resolves to the new sealed branded SHA-256.
+  expect((goodLauncher as any).approvedBinarySha256("aliasmode")).toBe(sealedSha);
+  store.close();
+  rmSync(runtimes, { recursive: true, force: true });
+});
