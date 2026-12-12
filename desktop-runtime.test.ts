@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   DESKTOP_PROTOCOL,
+  DESKTOP_SHUTDOWN_TIMEOUT_MS,
+  DESKTOP_STOP_TIMEOUT_MS,
   ManagedDesktopRuntime,
   agentControlNonce,
   desktopHealthMetadata,
@@ -114,37 +116,122 @@ test("desktop shutdown attempts both listener stops when one fails", async () =>
   expect(events.at(-1)).toBe("store");
 });
 
-test("desktop shutdown attempts every local browser after one stop throws", async () => {
+test("desktop shutdown attempts every local browser after one stop throws and reports unconfirmed count", async () => {
   const attempted: string[] = [];
-  const runtime = new ManagedDesktopRuntime({
-    server: { stop: async () => {} },
-    admission: admission(),
-    store: {
-      listLaunches: () => [{ profileId: "one" }, { profileId: "two" }],
-      close: () => {},
-    },
-    launcher: {
-      stop: async (id) => {
-        attempted.push(id);
-        if (id === "one") throw new Error("stop failed");
-        return true;
+  const errors: string[] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+  try {
+    const runtime = new ManagedDesktopRuntime({
+      server: { stop: async () => {} },
+      admission: admission(),
+      store: {
+        listLaunches: () => [{ profileId: "one" }, { profileId: "two" }],
+        close: () => {},
       },
-    },
-  });
-  await expect(runtime.shutdown()).rejects.toThrow("browser teardown was not confirmed");
-  expect(attempted).toEqual(["one", "two"]);
+      launcher: {
+        stop: async (id) => {
+          attempted.push(id);
+          if (id === "one") throw new Error("stop failed");
+          return true;
+        },
+      },
+    });
+    expect(await runtime.shutdown()).toEqual({ unconfirmed: 1 });
+    expect(attempted).toEqual(["one", "two"]);
+    expect(errors.some((line) => line.startsWith("shutdown_stop_unconfirmed profile="))).toBe(true);
+  } finally {
+    console.error = origError;
+  }
 });
 
-test("desktop shutdown fails closed when browser teardown is unconfirmed", async () => {
+test("desktop shutdown closes store and reports unconfirmed count instead of blocking Quit forever", async () => {
   let storeClosed = false;
-  const runtime = new ManagedDesktopRuntime({
-    server: { stop: async () => {} },
-    admission: admission(),
-    store: { listLaunches: () => [{ profileId: "one" }], close: () => { storeClosed = true; } },
-    launcher: { stop: async () => false },
-  });
-  await expect(runtime.shutdown()).rejects.toThrow("browser teardown was not confirmed");
-  expect(storeClosed).toBe(true);
+  const errors: string[] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+  try {
+    const runtime = new ManagedDesktopRuntime({
+      server: { stop: async () => {} },
+      admission: admission(),
+      store: { listLaunches: () => [{ profileId: "one" }], close: () => { storeClosed = true; } },
+      launcher: { stop: async () => false },
+    });
+    expect(await runtime.shutdown()).toEqual({ unconfirmed: 1 });
+    expect(storeClosed).toBe(true);
+    expect(errors.some((line) => line.startsWith("shutdown_stop_unconfirmed profile="))).toBe(true);
+  } finally {
+    console.error = origError;
+  }
+});
+
+test("desktop shutdown bounds a hung browser stop and continues to close remaining browsers within budget", async () => {
+  expect(DESKTOP_SHUTDOWN_TIMEOUT_MS).toBe(60_000);
+  expect(DESKTOP_STOP_TIMEOUT_MS).toBe(15_000);
+  const stopped: string[] = [];
+  let storeClosed = false;
+  const errors: string[] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+  try {
+    const started = Date.now();
+    const runtime = new ManagedDesktopRuntime({
+      server: { stop: async () => {} },
+      admission: admission(),
+      store: {
+        listLaunches: () => [{ profileId: "hung-browser" }, { profileId: "healthy-browser" }],
+        close: () => { storeClosed = true; },
+      },
+      launcher: {
+        stop: async (id) => {
+          if (id === "hung-browser") return new Promise<boolean>(() => {});
+          stopped.push(id);
+          return true;
+        },
+      },
+      stopTimeoutMs: 40,
+      shutdownTimeoutMs: 500,
+    });
+    const summary = await runtime.shutdown();
+    expect(summary).toEqual({ unconfirmed: 1 });
+    expect(Date.now() - started).toBeLessThan(400);
+    expect(stopped).toEqual(["healthy-browser"]);
+    expect(storeClosed).toBe(true);
+    expect(errors.filter((line) => line.startsWith("shutdown_stop_unconfirmed profile="))).toHaveLength(1);
+  } finally {
+    console.error = origError;
+  }
+});
+
+test("desktop shutdown counts remaining launches when the overall deadline expires before browser stops", async () => {
+  let storeClosed = false;
+  const errors: string[] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+  try {
+    const runtime = new ManagedDesktopRuntime({
+      server: { stop: async () => {} },
+      admission: admission(1, 0),
+      store: {
+        listLaunches: () => [{ profileId: "alpha" }, { profileId: "beta" }],
+        close: () => { storeClosed = true; },
+      },
+      launcher: { stop: async () => true },
+      wait: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 10))),
+      shutdownTimeoutMs: 30,
+    });
+    expect(await runtime.shutdown()).toEqual({ unconfirmed: 2 });
+    expect(storeClosed).toBe(true);
+    expect(errors.filter((line) => line.startsWith("shutdown_stop_unconfirmed profile="))).toHaveLength(2);
+  } finally {
+    console.error = origError;
+  }
+});
+
+test("desktop shutdown emits unconfirmed count in shutdown-complete protocol and log", () => {
+  const source = readFileSync(join(import.meta.dir, "cli.ts"), "utf8");
+  expect(source).toContain("shutdown-complete unconfirmed=${summary.unconfirmed}");
+  expect(source).toContain("unconfirmed: summary.unconfirmed");
 });
 
 test("the Windows installer stops a leftover sidecar before overwriting it", () => {

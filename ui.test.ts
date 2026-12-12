@@ -2099,3 +2099,61 @@ test("fingerprint check route opens only the AliasMode test page in a running pr
   expect(opened).toHaveLength(2);
   s.close();
 });
+
+test("close route bounds hung session capture on uncertain launches and proceeds to stop", async () => {
+  const s = store();
+  s.recordLaunch({ profileId: "k1d0cd11", pid: 4242, debugPort: 9412, ws: "ws://hung", startedAt: 123 });
+  const calls: string[] = [];
+  const errors: string[] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+  try {
+    const launcher: any = {
+      launchSnapshot: () => ({ running: false, state: "uncertain" }),
+      captureLocalSession: () => {
+        calls.push("capture:start");
+        return new Promise<boolean>(() => {});
+      },
+      stop: async (id: string) => {
+        calls.push(`stop:${id}`);
+        return true;
+      },
+    };
+    const started = Date.now();
+    const res = await handleUiRequest(
+      new Request("http://x/ui/api/profiles/k1d0cd11/close", { method: "POST" }),
+      launcher,
+      s,
+    );
+    const elapsed = Date.now() - started;
+    expect(res!.status).toBe(200);
+    expect(await res!.json()).toEqual({ ok: true, reclaimed: true });
+    expect(calls).toEqual(["capture:start", "stop:k1d0cd11"]);
+    expect(elapsed).toBeGreaterThanOrEqual(1_800);
+    expect(elapsed).toBeLessThan(3_500);
+    expect(errors.some((line) => /^capture_skipped profile=[a-f0-9]{8} reason=uncertain_timeout$/.test(line))).toBe(true);
+  } finally {
+    console.error = origError;
+    s.close();
+  }
+});
+
+test("close route on a running launch captures normally without marking reclaimed", async () => {
+  const s = store();
+  s.recordLaunch({ profileId: "k1d0cd11", pid: 4242, debugPort: 9412, ws: "ws://live", startedAt: 123 });
+  const calls: string[] = [];
+  const launcher: any = {
+    launchSnapshot: () => ({ running: true, state: "running" }),
+    captureLocalSession: async (id: string) => { calls.push(`capture:${id}`); return true; },
+    stop: async (id: string) => { calls.push(`stop:${id}`); return true; },
+  };
+  const res = await handleUiRequest(
+    new Request("http://x/ui/api/profiles/k1d0cd11/close", { method: "POST" }),
+    launcher,
+    s,
+  );
+  expect(res!.status).toBe(200);
+  expect(await res!.json()).toEqual({ ok: true });
+  expect(calls).toEqual(["capture:k1d0cd11", "stop:k1d0cd11"]);
+  s.close();
+});

@@ -966,3 +966,30 @@ test("a timed-out owner with a dead browser clears ownership without a force-kil
   expect(f.killed).not.toContain(202);
   expect(f.store.getLaunch(f.profile.id)).toBeNull();
 });
+
+test("an uncertain Firefox launch caps graceful close at 2s and uses short probe timeout before exact force-kill", async () => {
+  const f = fixture();
+  (f.launcher as any).gracefulStopMs = 8_000;
+  await f.launcher.start(f.profile.id);
+  // Expire proof so launchSnapshot reports uncertain while owner still answers status then stalls on close.
+  (f.launcher as any).launchProof.clear();
+  expect(f.launcher.launchSnapshot(f.profile.id)).toEqual({ running: false, state: "uncertain" });
+
+  const statusTimeouts: Array<number | undefined> = [];
+  const closeTimeouts: Array<number | undefined> = [];
+  const origCall = f.options.firefoxRuntime!.call;
+  f.options.firefoxRuntime!.call = async (owner, method, params, opts) => {
+    if (method === "status") statusTimeouts.push(opts?.timeoutMs);
+    return origCall(owner, method, params, opts);
+  };
+  (f.options.firefoxRuntime as any).close = async (_owner: unknown, opts?: { timeoutMs?: number }) => {
+    closeTimeouts.push(opts?.timeoutMs);
+    throw new FirefoxOwnerError("timeout", "Firefox owner operation timed out");
+  };
+
+  expect(await f.launcher.stop(f.profile.id)).toBe(true);
+  expect(statusTimeouts[0]).toBe(300);
+  expect(closeTimeouts).toEqual([2_000]);
+  expect(f.killed).toContain(202);
+  expect(f.store.getLaunch(f.profile.id)).toBeNull();
+});

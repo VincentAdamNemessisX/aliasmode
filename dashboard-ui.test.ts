@@ -196,3 +196,23 @@ test("views, sidebar, dark theme, cookies, and extensions stay cohesive", () => 
     expect(app).not.toContain(glyph);
   }
 });
+
+test("dashboard close and reclaim paths show progress and forced-cleanup toasts in all locales", () => {
+  expect(app).toContain("const closeOne = async (profile: UiProfile) => {");
+  expect(app).toContain('t("Closing {name}…", { name: profile.name })');
+  expect(app).toContain('t("{name}: unconfirmed state cleared; browser force-closed", { name: profile.name })');
+  expect(app).toContain('t("Unconfirmed state cleared; browser force-closed")');
+  expect(app).toContain('busy[p.id] ? t("Closing…") : uncertain ? t("Reclaim") : t("Close")');
+  const keys = [
+    "Closing…",
+    "Closing {name}…",
+    "Closed {name}",
+    "{name}: unconfirmed state cleared; browser force-closed",
+    "Unconfirmed state cleared; browser force-closed",
+    "Browser teardown could not be confirmed",
+  ];
+  for (const locale of ["zh-CN", "ru-RU"]) {
+    const catalog = JSON.parse(readFileSync(join(import.meta.dir, "web", "locales", `${locale}.json`), "utf8"));
+    for (const key of keys) expect(catalog[key]).toBeTruthy();
+  }
+});

@@ -143,22 +143,44 @@ function attachDesktopControl(
 ): void {
   let input = "";
   let exiting = false;
+  const writeAndExit = (payload: Record<string, unknown>, code: number) => {
+    const fallback = setTimeout(() => process.exit(code), 200);
+    fallback.unref?.();
+    try {
+      process.stdout.write(`${JSON.stringify(payload)}\n`, () => {
+        clearTimeout(fallback);
+        process.exit(code);
+      });
+    } catch {
+      clearTimeout(fallback);
+      process.exit(code);
+    }
+  };
   const shutdown = () => {
     if (exiting) return;
     exiting = true;
     void runtime.shutdown()
-      .then(() => {
-        process.stdout.write(
-          `${JSON.stringify({ protocol: DESKTOP_PROTOCOL, event: "shutdown-complete", nonce: health.instance })}\n`,
-          () => process.exit(0),
-        );
+      .then((summary) => {
+        console.log(`shutdown-complete unconfirmed=${summary.unconfirmed}`);
+        if (summary.unconfirmed > 0) {
+          console.error(
+            `desktop shutdown left ${summary.unconfirmed} unconfirmed browser(s) as survivor(s); see shutdown_stop_unconfirmed entries above`,
+          );
+        }
+        writeAndExit({
+          protocol: DESKTOP_PROTOCOL,
+          event: "shutdown-complete",
+          nonce: health.instance,
+          unconfirmed: summary.unconfirmed,
+        }, 0);
       })
       .catch((error) => {
         console.error(`desktop shutdown cleanup unconfirmed: ${error instanceof Error ? error.message : String(error)}`);
-        process.stdout.write(
-          `${JSON.stringify({ protocol: DESKTOP_PROTOCOL, event: "shutdown-failed", nonce: health.instance })}\n`,
-          () => process.exit(1),
-        );
+        writeAndExit({
+          protocol: DESKTOP_PROTOCOL,
+          event: "shutdown-failed",
+          nonce: health.instance,
+        }, 1);
       });
   };
 

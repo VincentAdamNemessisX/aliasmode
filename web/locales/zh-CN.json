@@ -504,5 +504,11 @@
   "Reclaim": "收回",
   "unknown": "未知",
   "A launch record exists but AliasMode cannot prove this browser is alive. Close it to reclaim the profile.": "存在启动记录，但 AliasMode 无法确认此浏览器仍在运行。关闭它以收回该配置。",
-  "…": "…"
+  "…": "…",
+  "Closing…": "正在关闭…",
+  "Closing {name}…": "正在关闭 {name}…",
+  "Closed {name}": "已关闭 {name}",
+  "{name}: unconfirmed state cleared; browser force-closed": "{name}：未确认，已强制清理",
+  "Unconfirmed state cleared; browser force-closed": "未确认，已强制清理",
+  "Browser teardown could not be confirmed": "无法确认浏览器已关闭"
 }
