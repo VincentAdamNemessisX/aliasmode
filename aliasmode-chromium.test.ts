@@ -22,9 +22,11 @@ import {
   hostChromiumRuntime,
   hostDisplayAvail,
   hostDisplayScale,
+  isLegacyMacosAliasmodeChromiumPath,
   LINUX_CHROMIUM_APPARMOR_PROFILE,
   linuxChromiumSandboxBlocked,
   machoCodeSliceSha256,
+  machoCodeSliceSha256FromBuffer,
   pruneBrowserRuntimes,
   shareChromiumComponents,
   supportsChromium155Host,
@@ -223,7 +225,7 @@ test("Linux x64 installs AliasMode's own 155 build from its zstd tar archive", a
 test("Windows, Linux and Apple Silicon macOS pin AliasMode's own 155.0.8059.85 build", () => {
   expect(aliasmodeChromiumExecutable("/runtimes", "win32")).toBe(join("/runtimes", "chromium-155.0.8059.85-aliasmode.5", "chrome.exe"));
   expect(aliasmodeChromiumExecutable("/runtimes", "darwin"))
-    .toBe(join("/runtimes", "chromium-155.0.8059.85-aliasmode.5", "Chromium.app/Contents/MacOS/Chromium"));
+    .toBe(join("/runtimes", "chromium-155.0.8059.85-aliasmode.5-branded", "Chromium.app/Contents/MacOS/Chromium"));
   expect(aliasmodeChromiumExecutable("/runtimes", "linux")).toBe(join("/runtimes", "chromium-155.0.8059.85-aliasmode.5", "chrome"));
   const mac = aliasmodeChromiumArchive("darwin");
   expect(mac.url)
@@ -569,6 +571,7 @@ const SEALED_MACOS_SHA = "e".repeat(64);
 function fakeMacosRelease(options: { failVerify?: boolean; tamperCodeSlice?: boolean } = {}) {
   const downloads: string[] = [];
   const commands: string[][] = [];
+  const clones: Array<[string, string]> = [];
   const deps: AliasmodeChromiumDeps = {
     download: async (url, output) => {
       downloads.push(url);
@@ -580,21 +583,28 @@ function fakeMacosRelease(options: { failVerify?: boolean; tamperCodeSlice?: boo
       writeFileSync(join(macosDir, "Chromium"), MACOS_155.executableSha256);
       writeFileSync(join(dirname(macosDir), "Info.plist"), "<plist/>");
     },
+    cloneDir: async (source, destination) => {
+      clones.push([source, destination]);
+      const macosDir = join(destination, "Chromium.app", "Contents", "MacOS");
+      mkdirSync(macosDir, { recursive: true });
+      writeFileSync(join(macosDir, "Chromium"), readFileSync(join(source, "Chromium.app", "Contents", "MacOS", "Chromium")));
+      writeFileSync(join(dirname(macosDir), "Info.plist"), readFileSync(join(source, "Chromium.app", "Contents", "Info.plist")));
+    },
     hashFile: async (path) => readFileSync(path, "utf8"),
     hashCodeSlice: async () => options.tamperCodeSlice ? "f".repeat(64) : ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
     run: async (command) => {
       commands.push(command);
-      if (command[0] === "codesign" && command.includes("--force")) {
+      if (command[0] === "/usr/bin/codesign" && command.includes("--force")) {
         // Simulate codesign updating the Mach-O signature bytes on disk.
         const appBundle = command.at(-1)!;
         writeFileSync(join(appBundle, "Contents", "MacOS", "Chromium"), SEALED_MACOS_SHA);
       }
-      if (options.failVerify && command[0] === "codesign" && command.includes("--verify")) {
+      if (options.failVerify && command[0] === "/usr/bin/codesign" && command.includes("--verify")) {
         throw new Error("codesign exited with code 1");
       }
     },
   };
-  return { deps, downloads, commands };
+  return { deps, downloads, commands, clones };
 }
 
 test("macOS Chromium 155 install rewrites display name to AliasMode Chromium, re-signs, verifies, and records sealed manifest", async () => {
@@ -605,17 +615,17 @@ test("macOS Chromium 155 install rewrites display name to AliasMode Chromium, re
   expect(executable).toBe(aliasmodeChromiumExecutable(root, "darwin"));
   expect(release.downloads).toEqual([MACOS_155.url]);
   expect(release.commands.map((c) => c.slice(0, 4))).toEqual([
-    ["plutil", "-replace", "CFBundleName", "-string"],
-    ["plutil", "-replace", "CFBundleDisplayName", "-string"],
-    ["codesign", "--force", "--deep", "--sign"],
-    ["codesign", "--verify", "--deep", "--strict"],
+    ["/usr/bin/plutil", "-replace", "CFBundleName", "-string"],
+    ["/usr/bin/plutil", "-replace", "CFBundleDisplayName", "-string"],
+    ["/usr/bin/codesign", "--force", "--deep", "--sign"],
+    ["/usr/bin/codesign", "--verify", "--deep", "--strict"],
   ]);
   expect(release.commands[0]![4]).toBe(ALIASMODE_CHROMIUM_BRAND_NAME);
   expect(release.commands[1]![4]).toBe(ALIASMODE_CHROMIUM_BRAND_NAME);
   // Bundle identifier must never be rewritten.
   expect(release.commands.some((c) => c.includes("CFBundleIdentifier"))).toBe(false);
 
-  const runtimeDir = join(root, "chromium-155.0.8059.85-aliasmode.5");
+  const runtimeDir = join(root, "chromium-155.0.8059.85-aliasmode.5-branded");
   const manifest = JSON.parse(readFileSync(join(runtimeDir, ALIASMODE_CHROMIUM_BRAND_MANIFEST), "utf8"));
   expect(manifest).toEqual({
     version: 1,
@@ -633,18 +643,46 @@ test("macOS Chromium 155 install rewrites display name to AliasMode Chromium, re
   expect(release.commands).toHaveLength(4);
 });
 
-test("macOS Chromium 155 upgrades an existing unbranded install in place without re-downloading", async () => {
+test("macOS Chromium 155 clones an existing unbranded install into a separate branded dir without mutating the live legacy dir, and rolls back cleanly on failure", async () => {
   const root = mkdtempSync(join(tmpdir(), "aliasmode-macos-upgrade-"));
-  const executable = aliasmodeChromiumExecutable(root, "darwin");
-  mkdirSync(dirname(executable), { recursive: true });
-  writeFileSync(executable, MACOS_155.executableSha256);
-  writeFileSync(join(dirname(dirname(executable)), "Info.plist"), "<plist/>");
-  const release = fakeMacosRelease();
+  const legacyDir = join(root, "chromium-155.0.8059.85-aliasmode.5");
+  const legacyExecutable = join(legacyDir, "Chromium.app", "Contents", "MacOS", "Chromium");
+  const legacyPlist = join(legacyDir, "Chromium.app", "Contents", "Info.plist");
+  mkdirSync(dirname(legacyExecutable), { recursive: true });
+  writeFileSync(legacyExecutable, MACOS_155.executableSha256);
+  writeFileSync(legacyPlist, "<plist>original</plist>");
+  expect(isLegacyMacosAliasmodeChromiumPath(root, legacyExecutable)).toBe(true);
 
-  expect(await ensureAliasmodeChromium(root, release.deps, "darwin")).toBe(executable);
-  expect(release.downloads).toEqual([]);
-  expect(release.commands).toHaveLength(4);
+  // While -branded does not exist yet, startup prune preserves legacyDir so offline clone-upgrade can use it.
+  pruneBrowserRuntimes(root, [], "darwin", "arm64");
+  expect(existsSync(legacyDir)).toBe(true);
+
+  // Failed upgrade leaves legacyDir 100% untouched, creates no branded target, and leaves no temp leftovers.
+  const failing = fakeMacosRelease({ failVerify: true });
+  await expect(ensureAliasmodeChromium(root, failing.deps, "darwin")).rejects.toThrow("codesign exited with code 1");
+  expect(failing.downloads).toEqual([]);
+  expect(failing.clones).toHaveLength(1);
+  expect(readFileSync(legacyExecutable, "utf8")).toBe(MACOS_155.executableSha256);
+  expect(readFileSync(legacyPlist, "utf8")).toBe("<plist>original</plist>");
+  expect(existsSync(aliasmodeChromiumExecutable(root, "darwin"))).toBe(false);
+  expect(readdirSync(root)).toEqual(["chromium-155.0.8059.85-aliasmode.5"]);
+
+  // Retry succeeds offline (0 downloads), publishes -branded beside intact legacyDir, and prune keeps live legacy survivor.
+  const ok = fakeMacosRelease();
+  const executable = await ensureAliasmodeChromium(root, ok.deps, "darwin");
+  expect(executable).toBe(aliasmodeChromiumExecutable(root, "darwin"));
+  expect(ok.downloads).toEqual([]);
+  expect(ok.commands).toHaveLength(4);
+  expect(readFileSync(legacyExecutable, "utf8")).toBe(MACOS_155.executableSha256);
+  expect(readFileSync(legacyPlist, "utf8")).toBe("<plist>original</plist>");
   expect(approvedAliasmodeChromiumSha256(root, "darwin")).toBe(SEALED_MACOS_SHA);
+
+  // While a survivor still runs from legacyExecutable, pruneBrowserRuntimes preserves it; once closed, prune removes it.
+  pruneBrowserRuntimes(root, [realpathSync(legacyExecutable)], "darwin", "arm64");
+  expect(existsSync(legacyDir)).toBe(true);
+  pruneBrowserRuntimes(root, [], "darwin", "arm64");
+  expect(existsSync(legacyDir)).toBe(false);
+  expect(existsSync(executable)).toBe(true);
 });
 
 test("macOS Chromium 155 aborts before publishing when codesign verify fails or code slice mismatches", async () => {
@@ -657,48 +695,87 @@ test("macOS Chromium 155 aborts before publishing when codesign verify fails or 
   }
 });
 
-test("machoCodeSliceSha256 is invariant across LC_CODE_SIGNATURE changes and detects code tampering", async () => {
-  const buildFakeMacho = (codeByte: number, sigBytes: number[], linkeditVmsize: bigint, linkeditFilesize: bigint) => {
-    const headerSize = 32;
-    const segCmdSize = 72; // LC_SEGMENT_64
-    const sigCmdSize = 16; // LC_CODE_SIGNATURE
-    const sizeofcmds = segCmdSize + sigCmdSize;
-    const codeSection = Buffer.alloc(64, codeByte);
-    const dataoff = headerSize + sizeofcmds + codeSection.length;
-    const sigBuf = Buffer.from(sigBytes);
-    const buf = Buffer.alloc(dataoff + sigBuf.length);
-    buf.writeUInt32LE(0xfeedfacf, 0); // MH_MAGIC_64
-    buf.writeUInt32LE(2, 16); // ncmds
-    buf.writeUInt32LE(sizeofcmds, 20);
-    // LC_SEGMENT_64 (__LINKEDIT)
-    let off = headerSize;
+function buildSyntheticMacho(options: {
+  codeByte?: number;
+  sigBytes?: number[];
+  linkeditVmsize?: bigint;
+  linkeditFilesize?: bigint;
+  trailingBytes?: number[];
+  segCmdSize?: number;
+  sigCmdSize?: number;
+  duplicateLinkedit?: boolean;
+  duplicateCodeSig?: boolean;
+  dataoffOverride?: number;
+  segnameRaw?: Buffer;
+} = {}): Buffer {
+  const headerSize = 32;
+  const segCmdSize = options.segCmdSize ?? 72;
+  const sigCmdSize = options.sigCmdSize ?? 16;
+  const segCount = options.duplicateLinkedit ? 2 : 1;
+  const sigCount = options.duplicateCodeSig ? 2 : 1;
+  const ncmds = segCount + sigCount;
+  const sizeofcmds = segCmdSize * segCount + sigCmdSize * sigCount;
+  const codeSection = Buffer.alloc(64, options.codeByte ?? 0x41);
+  const dataoff = options.dataoffOverride ?? (headerSize + sizeofcmds + codeSection.length);
+  const sigBuf = Buffer.from(options.sigBytes ?? [1, 2, 3, 4]);
+  const trailing = Buffer.from(options.trailingBytes ?? []);
+  const buf = Buffer.alloc(headerSize + sizeofcmds + codeSection.length + sigBuf.length + trailing.length);
+  buf.writeUInt32LE(0xfeedfacf, 0);
+  buf.writeUInt32LE(ncmds, 16);
+  buf.writeUInt32LE(sizeofcmds, 20);
+  let off = headerSize;
+  for (let i = 0; i < segCount; i++) {
     buf.writeUInt32LE(0x19, off);
     buf.writeUInt32LE(segCmdSize, off + 4);
-    buf.write("__LINKEDIT", off + 8, "ascii");
-    buf.writeBigUInt64LE(linkeditVmsize, off + 32);
-    buf.writeBigUInt64LE(linkeditFilesize, off + 48);
-    // LC_CODE_SIGNATURE
+    if (options.segnameRaw) {
+      options.segnameRaw.copy(buf, off + 8, 0, Math.min(16, options.segnameRaw.length));
+    } else {
+      buf.write("__LINKEDIT", off + 8, "ascii");
+    }
+    if (segCmdSize >= 56) {
+      buf.writeBigUInt64LE(options.linkeditVmsize ?? 16384n, off + 32);
+      buf.writeBigUInt64LE(options.linkeditFilesize ?? BigInt(sigBuf.length), off + 48);
+    }
     off += segCmdSize;
+  }
+  for (let i = 0; i < sigCount; i++) {
     buf.writeUInt32LE(0x1d, off);
     buf.writeUInt32LE(sigCmdSize, off + 4);
     buf.writeUInt32LE(dataoff, off + 8);
     buf.writeUInt32LE(sigBuf.length, off + 12);
-    codeSection.copy(buf, headerSize + sizeofcmds);
-    sigBuf.copy(buf, dataoff);
-    return buf;
-  };
+    off += sigCmdSize;
+  }
+  codeSection.copy(buf, headerSize + sizeofcmds);
+  sigBuf.copy(buf, headerSize + sizeofcmds + codeSection.length);
+  trailing.copy(buf, headerSize + sizeofcmds + codeSection.length + sigBuf.length);
+  return buf;
+}
 
+test("machoCodeSliceSha256 is invariant across LC_CODE_SIGNATURE changes, detects code tampering, and rejects malformed Mach-O boundaries", async () => {
   const dir = mkdtempSync(join(tmpdir(), "aliasmode-macho-"));
   const p1 = join(dir, "orig");
   const p2 = join(dir, "resigned");
   const p3 = join(dir, "tampered");
-  writeFileSync(p1, buildFakeMacho(0x41, [1, 2, 3, 4, 5, 6, 7, 8], 16384n, 544n));
-  writeFileSync(p2, buildFakeMacho(0x41, [9, 9, 9, 9], 8192n, 400n));
-  writeFileSync(p3, buildFakeMacho(0x42, [9, 9, 9, 9], 8192n, 400n));
+  writeFileSync(p1, buildSyntheticMacho({ codeByte: 0x41, sigBytes: [1, 2, 3, 4, 5, 6, 7, 8], linkeditVmsize: 16384n, linkeditFilesize: 544n }));
+  writeFileSync(p2, buildSyntheticMacho({ codeByte: 0x41, sigBytes: [9, 9, 9, 9], linkeditVmsize: 8192n, linkeditFilesize: 400n }));
+  writeFileSync(p3, buildSyntheticMacho({ codeByte: 0x42, sigBytes: [9, 9, 9, 9], linkeditVmsize: 8192n, linkeditFilesize: 400n }));
 
   const h1 = await machoCodeSliceSha256(p1);
   const h2 = await machoCodeSliceSha256(p2);
   const h3 = await machoCodeSliceSha256(p3);
   expect(h1).toBe(h2);
   expect(h1).not.toBe(h3);
+
+  // Embedded NUL after "__LINKEDIT" still matches C-string segname cleanly.
+  const nulName = Buffer.concat([Buffer.from("__LINKEDIT\0junk"), Buffer.alloc(1)]);
+  expect(() => machoCodeSliceSha256FromBuffer(buildSyntheticMacho({ segnameRaw: nulName }))).not.toThrow();
+
+  // Strict boundary rejections:
+  expect(() => machoCodeSliceSha256FromBuffer(buildSyntheticMacho({ trailingBytes: [0xde, 0xad] }))).toThrow("invalid LC_CODE_SIGNATURE bounds");
+  expect(() => machoCodeSliceSha256FromBuffer(buildSyntheticMacho({ sigBytes: [] }))).toThrow("invalid LC_CODE_SIGNATURE bounds");
+  expect(() => machoCodeSliceSha256FromBuffer(buildSyntheticMacho({ dataoffOverride: 16 }))).toThrow("invalid LC_CODE_SIGNATURE bounds");
+  expect(() => machoCodeSliceSha256FromBuffer(buildSyntheticMacho({ duplicateLinkedit: true }))).toThrow("duplicate __LINKEDIT");
+  expect(() => machoCodeSliceSha256FromBuffer(buildSyntheticMacho({ duplicateCodeSig: true }))).toThrow("duplicate LC_CODE_SIGNATURE");
+  expect(() => machoCodeSliceSha256FromBuffer(buildSyntheticMacho({ segCmdSize: 56 }))).toThrow("truncated LC_SEGMENT_64");
+  expect(() => machoCodeSliceSha256FromBuffer(buildSyntheticMacho({ sigCmdSize: 20 }))).toThrow("invalid LC_CODE_SIGNATURE command size");
 });

@@ -29,7 +29,7 @@ import {
   statSync,
   statfsSync,
 } from "node:fs";
-import { lstat, readdir, rm } from "node:fs/promises";
+import { lstat, readdir, readFile, rm } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
 import { dlopen, ptr } from "bun:ffi";
@@ -86,7 +86,8 @@ import {
   ensureCloakBrowser,
   hostDisplayAvail,
   hostDisplayScale,
-  machoCodeSliceSha256,
+  isLegacyMacosAliasmodeChromiumPath,
+  machoCodeSliceSha256FromBuffer,
   pruneBrowserRuntimes,
   shareChromiumComponents,
   supportsChromium155Host,
@@ -708,6 +709,8 @@ export interface LauncherOptions {
   chromiumRuntimeRoot?: string;
   /** Injectable Chromium 155 installer for tests. Returns chrome.exe. */
   ensureAliasmodeChromium?: (root: string) => Promise<string>;
+  /** Optional Mach-O code-slice SHA-256 pin override for deterministic tests (defaults to ALIASMODE_CHROMIUM_CODE_SLICE_SHA256). */
+  expectedAliasmodeCodeSliceSha256?: string;
   /** Installs the pinned CloakBrowser build, which the desktop apps download on first use. */
   ensureDownloadedCloakBrowser?: (root: string) => Promise<string>;
   /** True when Linux blocks the user namespace of Chrome's sandbox (see linuxChromiumSandboxBlocked). */
@@ -1091,6 +1094,7 @@ export class Launcher {
   private expectedFirefoxBinarySha256: string;
   private chromiumRuntimeRoot: string;
   private ensureAliasmodeChromiumFn: (root: string) => Promise<string>;
+  private expectedAliasmodeCodeSliceSha256: string;
   private ensureDownloadedCloakBrowserFn: (root: string) => Promise<string>;
   /** Runtimes whose background download started in this run. */
   private runtimePrefetches = new Set<string>();
@@ -1225,6 +1229,7 @@ export class Launcher {
     this.dataRoot = opts.dataRoot ?? DEFAULT_DATA_ROOT;
     this.chromiumRuntimeRoot = opts.chromiumRuntimeRoot ?? join(dirname(resolve(this.dataRoot)), "runtimes");
     this.ensureAliasmodeChromiumFn = opts.ensureAliasmodeChromium ?? ((root) => ensureAliasmodeChromium(root));
+    this.expectedAliasmodeCodeSliceSha256 = (opts.expectedAliasmodeCodeSliceSha256 ?? ALIASMODE_CHROMIUM_CODE_SLICE_SHA256).trim().toLowerCase();
     this.ensureDownloadedCloakBrowserFn = opts.ensureDownloadedCloakBrowser
       ?? ((root) => ensureCloakBrowser(root, this.hostPlatform, this.hostArch));
     this.chromiumSandboxBlockedFn = opts.chromiumSandboxBlocked ?? (() => false);
@@ -1424,8 +1429,20 @@ export class Launcher {
   }
 
   /** Validate the deployment pin without reading the configured binary. */
-  private approvedBinarySha256(engine: BinaryKind = "chromium"): string {
-    if (engine === "aliasmode") return approvedAliasmodeChromiumSha256(this.chromiumRuntimeRoot, this.hostPlatform);
+  private approvedBinarySha256(engine: BinaryKind = "chromium", existingLaunch?: LaunchInfo | null): string {
+    if (engine === "aliasmode") {
+      // A live macOS survivor started from the legacy unbranded directory stays approved
+      // until it closes, even after the new `-branded` directory is installed beside it.
+      if (
+        this.hostPlatform === "darwin"
+        && existingLaunch?.binaryPath
+        && existingLaunch.binarySha256 === aliasmodeChromiumArchive("darwin").executableSha256
+        && isLegacyMacosAliasmodeChromiumPath(this.chromiumRuntimeRoot, existingLaunch.binaryPath)
+      ) {
+        return existingLaunch.binarySha256;
+      }
+      return approvedAliasmodeChromiumSha256(this.chromiumRuntimeRoot, this.hostPlatform);
+    }
     if (engine === "chromium" && this.downloadsCloakBrowser()) {
       return cloakBrowserExecutableSha256(this.hostPlatform, this.hostArch)!;
     }
@@ -1475,9 +1492,20 @@ export class Launcher {
     if (!forceHash && this.verifiedBinaryCache?.key === key) return this.verifiedBinaryCache;
     if (!forceHash && this.binaryVerificationInFlight?.key === key) return this.binaryVerificationInFlight.promise;
 
+    const verifyMacosBrandedSlice = engine === "aliasmode"
+      && this.hostPlatform === "darwin"
+      && expected !== aliasmodeChromiumArchive("darwin").executableSha256;
     let promise!: Promise<{ key: string; path: string; sha256: string }>;
-    promise = sha256File(path)
-      .then((actual) => {
+    // Read the binary once when verifying both full-file SHA-256 and Mach-O code slice
+    // so there is zero TOCTOU window between the two digests.
+    const measureBinary = verifyMacosBrandedSlice
+      ? readFile(path).then((bytes) => ({
+          actual: createHash("sha256").update(bytes).digest("hex"),
+          codeSlice: machoCodeSliceSha256FromBuffer(bytes, basename(path)),
+        }))
+      : sha256File(path).then((actual) => ({ actual, codeSlice: null as string | null }));
+    promise = measureBinary
+      .then(({ actual, codeSlice }) => {
         // Detect an updater replacing the executable while it is being read.
         // The forced pre-spawn pass below also closes the longer preflight
         // window between the initial approval check and process creation.
@@ -1497,25 +1525,16 @@ export class Launcher {
           throw new Error("approved CloakBrowser binary changed while it was being verified; refusing to launch");
         }
         if (actual !== expected) {
+          this.log(`binary_verification failed engine=${engine} reason=hash_mismatch`);
           throw new Error(
             `CloakBrowser kernel hash mismatch for ${path}: expected ${expected}, measured ${actual}; refusing to launch`,
           );
         }
-        if (
-          engine === "aliasmode"
-          && this.hostPlatform === "darwin"
-          && expected !== aliasmodeChromiumArchive("darwin").executableSha256
-        ) {
-          return machoCodeSliceSha256(path).then((codeSlice) => {
-            if (codeSlice !== ALIASMODE_CHROMIUM_CODE_SLICE_SHA256) {
-              throw new Error(
-                `AliasMode Chromium Mach-O code slice mismatch for ${path}: expected ${ALIASMODE_CHROMIUM_CODE_SLICE_SHA256}, measured ${codeSlice}; refusing to launch`,
-              );
-            }
-            const verified = { key, path, sha256: actual };
-            this.verifiedBinaryCache = verified;
-            return verified;
-          });
+        if (verifyMacosBrandedSlice && codeSlice !== this.expectedAliasmodeCodeSliceSha256) {
+          this.log(`binary_verification failed engine=${engine} reason=macho_code_slice_mismatch`);
+          throw new Error(
+            `AliasMode Chromium Mach-O code slice mismatch for ${path}: expected ${this.expectedAliasmodeCodeSliceSha256}, measured ${codeSlice}; refusing to launch`,
+          );
         }
         const verified = { key, path, sha256: actual };
         this.verifiedBinaryCache = verified;
@@ -2229,10 +2248,11 @@ export class Launcher {
     let approvedBinarySha256: string;
     try {
       // A running browser is checked with the identity it was launched with; saved edits wait for its next start.
-      const checked = launchedProfile(profile, this.store.getLaunch(profileId));
+      const existingLaunch = this.store.getLaunch(profileId);
+      const checked = launchedProfile(profile, existingLaunch);
       this.assertHostCompatibility(checked);
       if (profile.engine === "firefox" && chromeArgs.length) throw new BrowserLaunchError("preflight", "firefox_arguments");
-      approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
+      approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile), existingLaunch);
     } catch (error) {
       return await this.rejectUnsafeExistingLaunch(profileId, "host/persona verification", error);
     }
@@ -4205,27 +4225,28 @@ export class Launcher {
     let profile = this.store.getProfile(profileId);
     if (!profile) throw new Error(`cannot verify survivor ${profileId}: profile is missing`);
     const snapshot = JSON.stringify(profile);
-    this.assertHostCompatibility(launchedProfile(profile, this.store.getLaunch(profileId)));
-    const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
+    const launch = this.store.getLaunch(profileId);
+    this.assertHostCompatibility(launchedProfile(profile, launch));
+    const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile), launch);
     if (!(await this.active(profileId))) throw new Error(`cannot verify survivor ${profileId}: browser identity/CDP is unavailable`);
 
-    const launch = this.store.getLaunch(profileId);
-    if (!launch) throw new Error(`cannot verify survivor ${profileId}: launch record is missing`);
+    const liveLaunch = this.store.getLaunch(profileId);
+    if (!liveLaunch) throw new Error(`cannot verify survivor ${profileId}: launch record is missing`);
     if (
-      launch.engine !== "firefox"
-      && launch.headless !== true
+      liveLaunch.engine !== "firefox"
+      && liveLaunch.headless !== true
       && !this.procs.has(profileId)
-      && launch.searchBootstrapRevision !== SEARCH_PROVIDER_BOOTSTRAP_REVISION
+      && liveLaunch.searchBootstrapRevision !== SEARCH_PROVIDER_BOOTSTRAP_REVISION
     ) {
       throw new Error(`cannot verify survivor ${profileId}: safe search setup was not attempted`);
     }
-    this.assertStoredLaunchPersona(profile, launch, approvedBinarySha256);
-    const generation = `${launch.debugPort}:${launch.startedAt}`;
+    this.assertStoredLaunchPersona(profile, liveLaunch, approvedBinarySha256);
+    const generation = `${liveLaunch.debugPort}:${liveLaunch.startedAt}`;
     profile = this.requireUnchangedProfile(profileId, snapshot, "survivor CDP verification");
     // A launch recorded before its identity was stored: the check above proved it runs with the
     // stored profile, so later edits apply at its next start instead of failing this check.
-    if (!launch.persona) this.store.setLaunchPersona(profileId, launch.startedAt, launchPersona(profile));
-    if (!launchedProfile(profile, launch).proxy) {
+    if (!liveLaunch.persona) this.store.setLaunchPersona(profileId, liveLaunch.startedAt, launchPersona(profile));
+    if (!launchedProfile(profile, liveLaunch).proxy) {
       this.markIdentityCertified(profileId);
       void this.watchSurvivorWindow(profileId);
       return;
@@ -4254,7 +4275,7 @@ export class Launcher {
       if (!profile) throw new Error(`cannot verify survivor ${profileId}: profile is missing`);
       const launch = this.store.getLaunch(profileId);
       this.assertHostCompatibility(launchedProfile(profile, launch));
-      const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
+      const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile), launch);
       if (!launch || `${launch.debugPort}:${launch.startedAt}` !== generation) return null;
       this.assertStoredLaunchPersona(profile, launch, approvedBinarySha256);
       // Hot-changed credentials on a redacted survivor cannot reattach its relay (P2-7 / R9 P2-4 fix).

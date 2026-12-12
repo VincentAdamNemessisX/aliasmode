@@ -40,10 +40,15 @@ const WINDOWS_BUILD = {
 };
 // The Mac build is ad-hoc signed by the linker only (not notarized). The app downloads it with
 // curl, which sets no quarantine mark, so Gatekeeper does not check it.
+const MACOS_LEGACY_DIR = `chromium-${OWN_VERSION}-${OWN_RELEASE}`;
 const MACOS_BUILD = {
   root: `aliasmode-chromium-${OWN_VERSION}-macos-arm64`,
   url: `${OWN_RELEASE_URL}/aliasmode-chromium-${OWN_VERSION}-macos-arm64.zip`,
-  dir: `chromium-${OWN_VERSION}-${OWN_RELEASE}`,
+  // Separate directory for the rebranded/ad-hoc-sealed bundle so an in-place upgrade
+  // never mutates a live unbranded Chromium survivor; pruneBrowserRuntimes cleans the
+  // legacy directory once no browser runs from it.
+  dir: `chromium-${OWN_VERSION}-${OWN_RELEASE}-branded`,
+  legacyDir: MACOS_LEGACY_DIR,
   archiveSha256: "5723d95c1d13e5efa6eba581ff799472cb9f4042a6a46961f43ba7eac7f78084",
   size: 159506881,
   executable: "Chromium.app/Contents/MacOS/Chromium",
@@ -95,6 +100,8 @@ interface PinnedRuntime {
   /** The profiles that wait for it, as the dashboard matches a download to its rows. */
   runtime: "aliasmode" | "cloakbrowser";
   dir: string;
+  /** Previous unbranded directory that can be cloned into `dir` without re-downloading. */
+  legacyDir?: string;
   url: string;
   archiveSha256: string;
   /** Archive size in bytes; only download progress uses it. */
@@ -118,7 +125,9 @@ function chromium155(platform: NodeJS.Platform): PinnedRuntime {
     archiveRoot: build.root,
     executable: build.executable,
     executableSha256: build.executableSha256,
-    ...(platform === "darwin" ? { executableCodeSha256: MACOS_BUILD.executableCodeSha256 } : {}),
+    ...(platform === "darwin"
+      ? { legacyDir: MACOS_BUILD.legacyDir, executableCodeSha256: MACOS_BUILD.executableCodeSha256 }
+      : {}),
   };
 }
 
@@ -260,6 +269,8 @@ export interface AliasmodeChromiumDeps {
   /** One download attempt. It continues the partial file that an earlier attempt or app run left. */
   download?: (url: string, output: string) => Promise<void>;
   extract?: (archive: string, directory: string) => Promise<void>;
+  /** Clone an existing unbranded macOS runtime directory into a temp staging directory (injectable for tests). */
+  cloneDir?: (source: string, destination: string) => Promise<void>;
   hashFile?: (path: string) => Promise<string>;
   /** Hash the Mach-O binary outside LC_CODE_SIGNATURE (injectable for tests). */
   hashCodeSlice?: (path: string) => Promise<string>;
@@ -272,52 +283,72 @@ const MACHO_64_LE_MAGIC = 0xfeedfacf;
 const LC_SEGMENT_64 = 0x19;
 const LC_CODE_SIGNATURE = 0x1d;
 const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
+const MACOS_PLUTIL = "/usr/bin/plutil";
+const MACOS_CODESIGN = "/usr/bin/codesign";
+const MACOS_CP = "/bin/cp";
 
 /**
- * Compute the SHA-256 of a 64-bit little-endian Mach-O executable excluding its
+ * Compute the SHA-256 of a 64-bit little-endian Mach-O executable buffer excluding its
  * trailing LC_CODE_SIGNATURE blob and the three header size fields that `codesign`
  * updates when sealing an ad-hoc signature (`__LINKEDIT.vmsize`, `__LINKEDIT.filesize`,
- * and `LC_CODE_SIGNATURE.datasize`). This remains bit-for-bit invariant across
- * `codesign --force --deep --sign -` on every macOS host while still pinning all
- * executable code, load commands, and dylib paths.
+ * and `LC_CODE_SIGNATURE.datasize`). Copies only the small load-command header slice
+ * (no full-file copy) and enforces strict structural bounds against trailing bytes,
+ * duplicate commands, and truncated load commands.
  */
-export async function machoCodeSliceSha256(path: string): Promise<string> {
-  const buf = Buffer.from(await readFile(path));
-  if (buf.length < 32 || buf.readUInt32LE(0) !== MACHO_64_LE_MAGIC) {
-    throw new Error(`expected a 64-bit Mach-O executable at ${path}`);
+export function machoCodeSliceSha256FromBuffer(raw: Buffer, label = "Mach-O binary"): string {
+  if (raw.length < 32 || raw.readUInt32LE(0) !== MACHO_64_LE_MAGIC) {
+    throw new Error(`expected a 64-bit Mach-O executable at ${label}`);
   }
-  const ncmds = buf.readUInt32LE(16);
-  const sizeofcmds = buf.readUInt32LE(20);
-  if (32 + sizeofcmds > buf.length) {
-    throw new Error(`truncated Mach-O load commands at ${path}`);
+  const ncmds = raw.readUInt32LE(16);
+  const sizeofcmds = raw.readUInt32LE(20);
+  const headerEnd = 32 + sizeofcmds;
+  if (headerEnd > raw.length) {
+    throw new Error(`truncated Mach-O load commands at ${label}`);
   }
+  const headerSlice = Buffer.from(raw.subarray(0, headerEnd));
   let off = 32;
   let dataoff = 0;
   let datasize = 0;
+  let linkeditSeen = false;
+  let sigSeen = false;
   for (let i = 0; i < ncmds; i++) {
-    if (off + 8 > 32 + sizeofcmds) throw new Error(`corrupt Mach-O load command table at ${path}`);
-    const cmd = buf.readUInt32LE(off);
-    const cmdsize = buf.readUInt32LE(off + 4);
-    if (cmdsize < 8 || off + cmdsize > 32 + sizeofcmds) {
-      throw new Error(`corrupt Mach-O load command size at ${path}`);
+    if (off + 8 > headerEnd) throw new Error(`corrupt Mach-O load command table at ${label}`);
+    const cmd = headerSlice.readUInt32LE(off);
+    const cmdsize = headerSlice.readUInt32LE(off + 4);
+    if (cmdsize < 8 || off + cmdsize > headerEnd) {
+      throw new Error(`corrupt Mach-O load command size at ${label}`);
     }
-    if (cmd === LC_SEGMENT_64 && cmdsize >= 56) {
-      const segname = buf.subarray(off + 8, off + 24).toString("ascii").replace(/\0+$/, "");
+    if (cmd === LC_SEGMENT_64) {
+      if (cmdsize < 72) throw new Error(`truncated LC_SEGMENT_64 command at ${label}`);
+      const segname = headerSlice.subarray(off + 8, off + 24).toString("ascii").split("\0", 1)[0];
       if (segname === "__LINKEDIT") {
-        buf.fill(0, off + 32, off + 40);
-        buf.fill(0, off + 48, off + 56);
+        if (linkeditSeen) throw new Error(`duplicate __LINKEDIT segment at ${label}`);
+        linkeditSeen = true;
+        headerSlice.fill(0, off + 32, off + 40);
+        headerSlice.fill(0, off + 48, off + 56);
       }
-    } else if (cmd === LC_CODE_SIGNATURE && cmdsize >= 16) {
-      dataoff = buf.readUInt32LE(off + 8);
-      datasize = buf.readUInt32LE(off + 12);
-      buf.fill(0, off + 12, off + 16);
+    } else if (cmd === LC_CODE_SIGNATURE) {
+      if (cmdsize !== 16) throw new Error(`invalid LC_CODE_SIGNATURE command size at ${label}`);
+      if (sigSeen) throw new Error(`duplicate LC_CODE_SIGNATURE command at ${label}`);
+      sigSeen = true;
+      dataoff = headerSlice.readUInt32LE(off + 8);
+      datasize = headerSlice.readUInt32LE(off + 12);
+      headerSlice.fill(0, off + 12, off + 16);
     }
     off += cmdsize;
   }
-  if (dataoff <= 0 || dataoff > buf.length || dataoff + datasize > buf.length) {
-    throw new Error(`Mach-O executable at ${path} has no valid LC_CODE_SIGNATURE`);
+  if (!sigSeen || datasize <= 0 || dataoff < headerEnd || dataoff > raw.length || dataoff + datasize !== raw.length) {
+    throw new Error(`Mach-O executable at ${label} has invalid LC_CODE_SIGNATURE bounds`);
   }
-  return createHash("sha256").update(buf.subarray(0, dataoff)).digest("hex");
+  return createHash("sha256")
+    .update(headerSlice)
+    .update(raw.subarray(headerEnd, dataoff))
+    .digest("hex");
+}
+
+export async function machoCodeSliceSha256(path: string): Promise<string> {
+  const raw = await readFile(path);
+  return machoCodeSliceSha256FromBuffer(raw, path);
 }
 
 interface MacosBrandManifest {
@@ -349,10 +380,26 @@ function readValidMacosBrandManifest(runtimeDir: string, spec: PinnedRuntime): M
   }
 }
 
+async function cloneMacosRuntimeDir(source: string, destination: string, deps: AliasmodeChromiumDeps): Promise<void> {
+  if (deps.cloneDir) {
+    await deps.cloneDir(source, destination);
+    return;
+  }
+  const exec = deps.run ?? run;
+  try {
+    // APFS copy-on-write clone is near-instant and preserves symlinks/xattrs.
+    await exec([MACOS_CP, "-cR", source, destination]);
+  } catch {
+    rmSync(destination, { recursive: true, force: true });
+    await exec([MACOS_CP, "-R", source, destination]);
+  }
+}
+
 /**
  * Rewrite macOS Chromium.app's CFBundleName & CFBundleDisplayName to "AliasMode Chromium"
  * (preserving org.chromium.Chromium), ad-hoc re-sign & strictly verify the bundle, confirm
  * the Mach-O code slice still matches our pinned digest, and record the sealed executable hash.
+ * Always operates inside a temporary staging directory — never mutates a live runtime dir.
  */
 async function brandMacosChromiumApp(
   runtimeDir: string,
@@ -365,10 +412,10 @@ async function brandMacosChromiumApp(
   const hashCodeSlice = deps.hashCodeSlice ?? machoCodeSliceSha256;
   const appBundle = join(runtimeDir, "Chromium.app");
   const infoPlist = join(appBundle, "Contents", "Info.plist");
-  await exec(["plutil", "-replace", "CFBundleName", "-string", ALIASMODE_CHROMIUM_BRAND_NAME, infoPlist]);
-  await exec(["plutil", "-replace", "CFBundleDisplayName", "-string", ALIASMODE_CHROMIUM_BRAND_NAME, infoPlist]);
-  await exec(["codesign", "--force", "--deep", "--sign", "-", appBundle]);
-  await exec(["codesign", "--verify", "--deep", "--strict", appBundle]);
+  await exec([MACOS_PLUTIL, "-replace", "CFBundleName", "-string", ALIASMODE_CHROMIUM_BRAND_NAME, infoPlist]);
+  await exec([MACOS_PLUTIL, "-replace", "CFBundleDisplayName", "-string", ALIASMODE_CHROMIUM_BRAND_NAME, infoPlist]);
+  await exec([MACOS_CODESIGN, "--force", "--deep", "--sign", "-", appBundle]);
+  await exec([MACOS_CODESIGN, "--verify", "--deep", "--strict", appBundle]);
   if (spec.executableCodeSha256) {
     const codeHash = await hashCodeSlice(executable);
     if (codeHash !== spec.executableCodeSha256) {
@@ -388,9 +435,24 @@ async function brandMacosChromiumApp(
     sealedExecutableSha256,
   };
   const manifestPath = join(runtimeDir, ALIASMODE_CHROMIUM_BRAND_MANIFEST);
-  const tmpPath = `${manifestPath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(manifest, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  renameSync(tmpPath, manifestPath);
+  const tmpPath = `${manifestPath}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(manifest, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, manifestPath);
+  } finally {
+    rmSync(tmpPath, { force: true });
+  }
+}
+
+/** True iff `binaryPath` is the legacy unbranded macOS Chromium 155 executable under `root`. */
+export function isLegacyMacosAliasmodeChromiumPath(root: string, binaryPath: string): boolean {
+  const expected = join(root, MACOS_LEGACY_DIR, MACOS_BUILD.executable);
+  if (binaryPath === expected) return true;
+  try {
+    return existsSync(expected) && existsSync(binaryPath) && realpathSync(binaryPath) === realpathSync(expected);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -576,10 +638,6 @@ async function install(spec: PinnedRuntime, root: string, deps: AliasmodeChromiu
       ) {
         return executable;
       }
-      if (await hashFile(executable) === spec.executableSha256) {
-        await brandMacosChromiumApp(target, executable, spec, deps);
-        return executable;
-      }
     } else if (await hashFile(executable) === spec.executableSha256) {
       await prepareWindowsAccess(target, deps, platform);
       return executable;
@@ -590,6 +648,31 @@ async function install(spec: PinnedRuntime, root: string, deps: AliasmodeChromiu
   const tempPrefix = `.${spec.dir}-`;
   for (const entry of readdirSync(root)) {
     if (entry.startsWith(tempPrefix)) rmSync(join(root, entry), { recursive: true, force: true });
+  }
+
+  // Upgrade from an existing unbranded macOS runtime by cloning into a temp staging dir
+  // so any running unbranded survivor stays untouched and branding failure rolls back cleanly.
+  if (needsMacosBrand && spec.legacyDir) {
+    const legacyDir = join(root, spec.legacyDir);
+    const legacyExecutable = join(legacyDir, spec.executable);
+    if (existsSync(legacyExecutable) && await hashFile(legacyExecutable) === spec.executableSha256) {
+      const temp = join(root, `${tempPrefix}${process.pid}-${Date.now()}-${randomUUID()}`);
+      const staged = join(temp, "runtime");
+      mkdirSync(temp, { recursive: true });
+      try {
+        await cloneMacosRuntimeDir(legacyDir, staged, deps);
+        const stagedExecutable = join(staged, spec.executable);
+        if (await hashFile(stagedExecutable) !== spec.executableSha256) {
+          throw new Error(`${spec.label} cloned executable did not match its pinned SHA-256`);
+        }
+        await brandMacosChromiumApp(staged, stagedExecutable, spec, deps);
+        rmSync(target, { recursive: true, force: true });
+        await renameWhenUnlocked(staged, target);
+        return executable;
+      } finally {
+        rmSync(temp, { recursive: true, force: true });
+      }
+    }
   }
   const partial = join(root, partialName(spec));
   await trackRuntimeDownload(spec.runtime, partial, spec.size, () => downloadWithRetry(
@@ -671,7 +754,13 @@ export function pruneBrowserRuntimes(root: string, inUse: readonly string[], pla
     return;
   }
   const pins = [chromium155(platform), ...(cloakBrowser(platform, arch) ? [cloakBrowser(platform, arch)!] : [])];
-  const keep = new Set(pins.flatMap((spec) => [spec.dir, partialName(spec)]));
+  // Keep a macOS legacy unbranded directory until its `-branded` clone has been published,
+  // so startup pruning never deletes it before an offline clone-upgrade can run.
+  const keep = new Set(pins.flatMap((spec) => [
+    spec.dir,
+    partialName(spec),
+    ...(spec.legacyDir && !existsSync(join(real, spec.dir)) ? [spec.legacyDir] : []),
+  ]));
   for (const entry of entries) {
     if (!/^\.?(chromium|cloakbrowser)-/.test(entry) || keep.has(entry)) continue;
     // An install running now owns its temporary folder; the next install removes stale ones.
