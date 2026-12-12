@@ -38,21 +38,25 @@ export const DEFAULT_AUTH_FAILURE_THRESHOLD = 3;
 export const DEFAULT_AUTH_COOLDOWN_MS = 30_000;
 export const DEFAULT_AUTH_MAX_COOLDOWN_MS = 120_000;
 
-export const PROXY_AUTH_CIRCUIT_OPEN_RESPONSE =
-  "HTTP/1.1 502 Bad Gateway\r\n" +
-  "Content-Type: text/plain; charset=utf-8\r\n" +
-  "Connection: close\r\n" +
-  "Content-Length: 48\r\n" +
-  "\r\n" +
-  "Upstream proxy authentication failed (circuit open)";
+function http502Response(body: string): string {
+  const byteLength = Buffer.byteLength(body, "utf8");
+  return (
+    "HTTP/1.1 502 Bad Gateway\r\n" +
+    "Content-Type: text/plain; charset=utf-8\r\n" +
+    "Connection: close\r\n" +
+    `Content-Length: ${byteLength}\r\n` +
+    "\r\n" +
+    body
+  );
+}
 
-export const PROXY_AUTH_FAILED_RESPONSE =
-  "HTTP/1.1 502 Bad Gateway\r\n" +
-  "Content-Type: text/plain; charset=utf-8\r\n" +
-  "Connection: close\r\n" +
-  "Content-Length: 36\r\n" +
-  "\r\n" +
-  "Upstream proxy authentication failed";
+export const PROXY_AUTH_CIRCUIT_OPEN_RESPONSE = http502Response(
+  "Upstream proxy authentication failed (circuit open)",
+);
+
+export const PROXY_AUTH_FAILED_RESPONSE = http502Response(
+  "Upstream proxy authentication failed",
+);
 
 const HTTP_407_STATUS_RE = /^HTTP\/\d(?:\.\d)?\s+407(?:\s|$)/i;
 const SOCKS5_AUTH_ERROR_RE = /SOCKS5 proxy (?:authentication failed|rejected all authentication methods|refused required username\/password authentication)/i;

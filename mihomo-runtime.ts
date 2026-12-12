@@ -1568,19 +1568,27 @@ function startLoopbackBreakerGate(
     });
 
     if (permit.probe) {
-      upstream.once("data", (chunk: Buffer) => {
-        // Confirm recovery only when Mihomo answers with a non-error HTTP status
-        // or SOCKS5 success header (and no auth failure tripped meanwhile).
-        if (!probeSettled && !breaker.isOpen()) {
-          const head = chunk.subarray(0, 24).toString("latin1");
-          const httpOk = /^HTTP\/\d(?:\.\d)?\s+[23]\d\d(?:\s|$)/i.test(head);
-          const socksOk = chunk.length >= 2 && chunk[0] === 0x05 && chunk[1] === 0x00;
-          if (httpOk || socksOk) {
-            probeSettled = true;
-            breaker.recordSuccess();
-          }
+      let probeBuf = Buffer.alloc(0);
+      const onProbeData = (chunk: Buffer) => {
+        if (probeSettled || breaker.isOpen()) {
+          upstream.removeListener("data", onProbeData);
+          return;
         }
-      });
+        probeBuf = Buffer.concat([probeBuf, chunk.subarray(0, Math.max(0, 24 - probeBuf.length))]);
+        const socksOk = probeBuf.length >= 2 && probeBuf[0] === 0x05 && probeBuf[1] === 0x00;
+        const head = probeBuf.toString("latin1");
+        const httpOk = /^HTTP\/\d(?:\.\d)?\s+[23]\d\d(?:\s|$)/i.test(head);
+        if (httpOk || socksOk) {
+          probeSettled = true;
+          upstream.removeListener("data", onProbeData);
+          breaker.recordSuccess();
+          return;
+        }
+        if (probeBuf.length >= 24) {
+          upstream.removeListener("data", onProbeData);
+        }
+      };
+      upstream.on("data", onProbeData);
     }
 
     client.pipe(upstream);
@@ -1732,16 +1740,18 @@ export async function startMihomoRelay(
         if (!listeningReady && listeningPortPattern.test(rawLine)) {
           listeningReady = true;
         }
-        // Suppress routine `level=info` lines (including traffic logs) while always forwarding warnings/errors/fatal.
-        if (/\blevel=info\b/i.test(rawLine) && !wasBindError) return;
-        const clean = sanitizeMihomoLogLine(rawLine, secrets);
-        if (!clean) return;
-        if (authBreaker && isMihomoAuthFailureLine(clean)) {
+        // Classify auth failures before suppressing routine `level=info` lines so a
+        // Mihomo build logging `HTTP need auth` at info level still trips the breaker.
+        if (authBreaker && isMihomoAuthFailureLine(rawLine)) {
           const alreadyOpen = authBreaker.isOpen();
           const tripped = authBreaker.recordAuthFailure("mihomo_auth");
           if (tripped) gate?.severActive();
           if (alreadyOpen || tripped) return;
         }
+        // Suppress routine `level=info` lines (including traffic logs) while always forwarding warnings/errors/fatal.
+        if (/\blevel=info\b/i.test(rawLine) && !wasBindError) return;
+        const clean = sanitizeMihomoLogLine(rawLine, secrets);
+        if (!clean) return;
         stderrLines.push(clean);
         if (stderrLines.length > 20) stderrLines.shift();
         log(`mihomo: ${clean}`);

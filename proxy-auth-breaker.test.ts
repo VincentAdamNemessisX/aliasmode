@@ -3,6 +3,8 @@ import {
   DEFAULT_AUTH_COOLDOWN_MS,
   DEFAULT_AUTH_FAILURE_THRESHOLD,
   DEFAULT_AUTH_MAX_COOLDOWN_MS,
+  PROXY_AUTH_CIRCUIT_OPEN_RESPONSE,
+  PROXY_AUTH_FAILED_RESPONSE,
   ProxyAuthCircuitBreaker,
   isHttpAuthFailureStatus,
   isMihomoAuthFailureLine,
@@ -113,4 +115,18 @@ test("auth failure classifiers match HTTP 407, SOCKS5 auth, and Mihomo warnings 
   expect(isMihomoAuthFailureLine("dial error: 407 Proxy Authentication Required")).toBe(true);
   expect(isMihomoAuthFailureLine("socks5 username/password authentication failed")).toBe(true);
   expect(isMihomoAuthFailureLine('level=warning msg="[TCP] dial proxy error: connection refused"')).toBe(false);
+});
+
+test("HTTP 502 breaker responses declare exact Content-Length matching body byte length", () => {
+  for (const response of [PROXY_AUTH_CIRCUIT_OPEN_RESPONSE, PROXY_AUTH_FAILED_RESPONSE]) {
+    const sep = response.indexOf("\r\n\r\n");
+    expect(sep).toBeGreaterThan(0);
+    const headers = response.slice(0, sep);
+    const body = response.slice(sep + 4);
+    const match = headers.match(/^Content-Length:\s*(\d+)$/mi);
+    expect(match).not.toBeNull();
+    expect(Number(match![1])).toBe(Buffer.byteLength(body, "utf8"));
+  }
+  expect(PROXY_AUTH_CIRCUIT_OPEN_RESPONSE).toContain("Content-Length: 51\r\n");
+  expect(PROXY_AUTH_FAILED_RESPONSE).toContain("Content-Length: 36\r\n");
 });
