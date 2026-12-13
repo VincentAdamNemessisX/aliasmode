@@ -5554,7 +5554,11 @@ function readDarwinFirefoxKernelRecord(pid: number): DarwinFirefoxKernelRecord |
 }
 
 function isDarwinFirefoxCandidate(commandLine: string): boolean {
-  return commandLine.includes("-profile") || commandLine.includes("--aliasmode-firefox-owner=");
+  // Match only a standalone `-profile` flag (not `--profile`, `--force-color-profile=srgb`,
+  // or `--start-stack-profiler` in unrelated macOS apps whose proc_pidpath may fail and
+  // falsely poison the snapshot as incomplete).
+  return /(?:^|\s)-profile(?:\s|$)/.test(commandLine)
+    || commandLine.includes("--aliasmode-firefox-owner=");
 }
 
 /** Keep ps as a PID candidate list only; executable and argv come from kernel APIs. */

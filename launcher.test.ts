@@ -1920,6 +1920,33 @@ test("Darwin Firefox kernel argv rejects split and sibling profiles, bad generat
   expect(parseDarwinKernelExecutablePath(executable, 3)).toBeNull();
 });
 
+test("Darwin Firefox snapshot ignores unrelated macOS processes carrying --profile, --force-color-profile, or --start-stack-profiler", () => {
+  const identity = {
+    binaryPath: "/Applications/AliasMode.app/Contents/Resources/firefox/AliasMode.app/Contents/MacOS/aliasmode",
+    userDataDir: "/Users/test/profiles/p1",
+    ownerBinaryPath: "/Applications/AliasMode.app/Contents/Resources/playwright/node/node",
+    generation: "gen-real",
+  };
+  const raw = [
+    "  301 1 /Users/test/bin/rwi-mcp --profile /Users/test/profile.json",
+    "  302 1 /Applications/QQ.app/Contents/MacOS/QQ --force-color-profile=srgb",
+    "  303 1 /Applications/Vivaldi.app/Contents/MacOS/Vivaldi --start-stack-profiler",
+    `  304 1 ${identity.binaryPath} -profile ${identity.userDataDir}`,
+    `  305 1 ${identity.ownerBinaryPath} firefox-worker.mjs --aliasmode-firefox-owner=${identity.generation}`,
+  ].join("\n");
+  const queried: number[] = [];
+  const snapshot = parseDarwinFirefoxPsSnapshot(raw, (pid) => {
+    queried.push(pid);
+    if (pid === 304) return { executablePath: identity.binaryPath, argv: [identity.binaryPath, "-profile", identity.userDataDir] };
+    if (pid === 305) return { executablePath: identity.ownerBinaryPath, argv: [identity.ownerBinaryPath, "firefox-worker.mjs", `--aliasmode-firefox-owner=${identity.generation}`] };
+    // Simulate proc_pidpath=0 on unrelated binaries: must never be queried or poison incomplete.
+    return null;
+  });
+  expect(queried).toEqual([304, 305]);
+  expect(snapshot.incomplete).toBe(false);
+  expect(matchFirefoxProcesses(identity, snapshot)).toEqual({ browsers: [304], owners: [305] });
+});
+
 test("native Windows process structures decode into exact identity fields", () => {
   const entry = new Uint8Array(568);
   const entryView = new DataView(entry.buffer);
