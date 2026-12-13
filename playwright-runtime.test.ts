@@ -205,7 +205,15 @@ test("worker timeout kills only the worker and waits for its exit", async () => 
       kill() { killed = true; closeOutput(); markKilled(); },
     }),
   }).then(() => null, (error) => error);
-  await Promise.race([killedPromise, Bun.sleep(500)]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      killedPromise,
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, 500); }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
   expect(killed).toBe(true);
   resolveExit(137);
   expect(await result).toMatchObject({ code: "timeout" });

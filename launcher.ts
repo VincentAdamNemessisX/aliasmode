@@ -1501,11 +1501,11 @@ export class Launcher {
     const measureBinary = verifyMacosBrandedSlice
       ? readFile(path).then((bytes) => ({
           actual: createHash("sha256").update(bytes).digest("hex"),
-          codeSlice: machoCodeSliceSha256FromBuffer(bytes, basename(path)),
+          bytes: bytes as Buffer | null,
         }))
-      : sha256File(path).then((actual) => ({ actual, codeSlice: null as string | null }));
+      : sha256File(path).then((actual) => ({ actual, bytes: null as Buffer | null }));
     promise = measureBinary
-      .then(({ actual, codeSlice }) => {
+      .then(({ actual, bytes }) => {
         // Detect an updater replacing the executable while it is being read.
         // The forced pre-spawn pass below also closes the longer preflight
         // window between the initial approval check and process creation.
@@ -1530,11 +1530,20 @@ export class Launcher {
             `CloakBrowser kernel hash mismatch for ${path}: expected ${expected}, measured ${actual}; refusing to launch`,
           );
         }
-        if (verifyMacosBrandedSlice && codeSlice !== this.expectedAliasmodeCodeSliceSha256) {
-          this.log(`binary_verification failed engine=${engine} reason=macho_code_slice_mismatch`);
-          throw new Error(
-            `AliasMode Chromium Mach-O code slice mismatch for ${path}: expected ${this.expectedAliasmodeCodeSliceSha256}, measured ${codeSlice}; refusing to launch`,
-          );
+        if (verifyMacosBrandedSlice) {
+          let codeSlice: string;
+          try {
+            codeSlice = machoCodeSliceSha256FromBuffer(bytes!, basename(path));
+          } catch (error) {
+            this.log(`binary_verification failed engine=${engine} reason=macho_parse_error`);
+            throw error;
+          }
+          if (codeSlice !== this.expectedAliasmodeCodeSliceSha256) {
+            this.log(`binary_verification failed engine=${engine} reason=macho_code_slice_mismatch`);
+            throw new Error(
+              `AliasMode Chromium Mach-O code slice mismatch for ${path}: expected ${this.expectedAliasmodeCodeSliceSha256}, measured ${codeSlice}; refusing to launch`,
+            );
+          }
         }
         const verified = { key, path, sha256: actual };
         this.verifiedBinaryCache = verified;
@@ -4227,11 +4236,11 @@ export class Launcher {
     const snapshot = JSON.stringify(profile);
     const launch = this.store.getLaunch(profileId);
     this.assertHostCompatibility(launchedProfile(profile, launch));
-    const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile), launch);
     if (!(await this.active(profileId))) throw new Error(`cannot verify survivor ${profileId}: browser identity/CDP is unavailable`);
 
     const liveLaunch = this.store.getLaunch(profileId);
     if (!liveLaunch) throw new Error(`cannot verify survivor ${profileId}: launch record is missing`);
+    const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile), liveLaunch);
     if (
       liveLaunch.engine !== "firefox"
       && liveLaunch.headless !== true

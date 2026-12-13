@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (defaults to v<version> from src-tauri/tauri.conf.json)
+        description: Release tag (defaults to v<version> from src-tauri/tauri.conf.json; pass "dry-run" to build & upload all platform artifacts without publishing a GitHub Release)
         required: false
         default: ""
         type: string
@@ -297,7 +297,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [windows, macos, linux]
-    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !(github.event_name == 'workflow_dispatch' && inputs.tag == 'dry-run') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

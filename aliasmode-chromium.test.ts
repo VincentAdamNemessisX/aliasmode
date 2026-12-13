@@ -695,6 +695,34 @@ test("macOS Chromium 155 aborts before publishing when codesign verify fails or 
   }
 });
 
+test("macOS Chromium 155 fast path recovers by reinstalling if hashCodeSlice throws on a corrupt branded binary", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aliasmode-macos-corrupt-"));
+  const brandedDir = join(root, "chromium-155.0.8059.85-aliasmode.5-branded");
+  const brandedExec = join(brandedDir, "Chromium.app", "Contents", "MacOS", "Chromium");
+  mkdirSync(dirname(brandedExec), { recursive: true });
+  writeFileSync(brandedExec, SEALED_MACOS_SHA);
+  writeFileSync(join(brandedDir, ALIASMODE_CHROMIUM_BRAND_MANIFEST), JSON.stringify({
+    version: 1,
+    displayName: ALIASMODE_CHROMIUM_BRAND_NAME,
+    bundleIdentifier: ALIASMODE_CHROMIUM_BUNDLE_ID,
+    sourceExecutableSha256: MACOS_155.executableSha256,
+    codeSliceSha256: ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
+    sealedExecutableSha256: SEALED_MACOS_SHA,
+  }));
+
+  const release = fakeMacosRelease();
+  let sliceCalls = 0;
+  const origHashCodeSlice = release.deps.hashCodeSlice!;
+  release.deps.hashCodeSlice = async (path) => {
+    sliceCalls += 1;
+    if (sliceCalls === 1) throw new Error("expected a 64-bit Mach-O executable");
+    return origHashCodeSlice(path);
+  };
+  const executable = await ensureAliasmodeChromium(root, release.deps, "darwin");
+  expect(executable).toBe(brandedExec);
+  expect(release.downloads).toHaveLength(1);
+});
+
 function buildSyntheticMacho(options: {
   codeByte?: number;
   sigBytes?: number[];
