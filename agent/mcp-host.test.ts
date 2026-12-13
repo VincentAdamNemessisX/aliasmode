@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createAliasModeMcp, sanitizeEnvironment } from "./mcp-host.mjs";
+import { createAliasModeMcp, isDirectEntrypoint, sanitizeEnvironment } from "./mcp-host.mjs";
 
 class FakeRuntime {
   events: string[] = [];
@@ -405,4 +405,26 @@ test("all MCP tool schemas avoid empty enum strings for strict LLM clients", asy
 
   await client.close();
   await host.close();
+});
+
+test("isDirectEntrypoint recognizes symlinked paths to mcp-host.mjs", async () => {
+  const { mkdtempSync, rmSync, symlinkSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+
+  const realHost = join(dirname(fileURLToPath(import.meta.url)), "mcp-host.mjs");
+  const moduleUrl = pathToFileURL(realHost).href;
+  const dir = mkdtempSync(join(tmpdir(), "aliasmode-mcp-symlink-"));
+  try {
+    const linkDir = join(dir, "linked-agent");
+    symlinkSync(dirname(realHost), linkDir, process.platform === "win32" ? "junction" : "dir");
+    const symlinkedHost = join(linkDir, "mcp-host.mjs");
+    expect(isDirectEntrypoint(realHost, moduleUrl)).toBe(true);
+    expect(isDirectEntrypoint(symlinkedHost, moduleUrl)).toBe(true);
+    expect(isDirectEntrypoint(join(dir, "other.mjs"), moduleUrl)).toBe(false);
+    expect(isDirectEntrypoint(undefined, moduleUrl)).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

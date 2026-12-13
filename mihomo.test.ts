@@ -642,6 +642,48 @@ describe("Mihomo config builder & real sidecar relay", () => {
     const rules = buildClashTunRuleList("/tmp/aliasmode-state", { platform: "linux", includeHostExternalBinary: false });
     expect(rules.some((rule) => rule.includes("IN-TYPE,TUN") && rule.includes("mihomo"))).toBe(true);
     expect(rules.some((rule) => rule.includes("chrome"))).toBe(true);
+    const extractPathRegex = (rule: string) => {
+      const m = rule.match(/\(PROCESS-PATH-REGEX,([^)]+)\)/);
+      return m ? new RegExp(m[1]!) : null;
+    };
+    const matchesAny = (list: string[], candidate: string) =>
+      list.some((r) => extractPathRegex(r)?.test(candidate) === true);
+
+    // Bundled AliasMode Firefox paths must match TUN bypass rules on all three platforms (PR #8 P2-1)
+    expect(matchesAny(rules, "/usr/lib/AliasMode/firefox/aliasmode")).toBe(true);
+    const macRules = buildClashTunRuleList("/Users/u/Library/Application Support/com.aliasmode.desktop", {
+      platform: "darwin",
+      includeHostExternalBinary: false,
+      firefoxBinaryPath: "/opt/custom/AliasMode.app/Contents/Resources/firefox/AliasMode.app/Contents/MacOS/aliasmode",
+    });
+    expect(matchesAny(macRules, "/Applications/AliasMode.app/Contents/Resources/firefox/AliasMode.app/Contents/MacOS/aliasmode")).toBe(true);
+    expect(matchesAny(macRules, "/Users/u/Library/Application Support/com.aliasmode.desktop/runtimes/chromium-155.0.8059.85-aliasmode.5-branded/Chromium.app/Contents/MacOS/Chromium")).toBe(true);
+    expect(matchesAny(macRules, "/opt/custom/AliasMode.app/Contents/Resources/firefox/AliasMode.app/Contents/MacOS/aliasmode")).toBe(true);
+    const winRules = buildClashTunRuleList("C:\\Users\\u\\AppData\\Roaming\\com.aliasmode.desktop", {
+      platform: "win32",
+      includeHostExternalBinary: false,
+    });
+    expect(matchesAny(winRules, "C:\\Users\\u\\AppData\\Local\\AliasMode\\firefox\\aliasmode.exe")).toBe(true);
+    // Validate every platform's rules against real Mihomo when available
+    if (detectedBinary && existsSync(detectedBinary)) {
+      const dir = mkdtempSync(join(tmpdir(), "aliasmode-tun-rules-"));
+      try {
+        for (const [label, rlist] of [["darwin", macRules], ["linux", rules], ["win32", winRules]] as const) {
+          const cfgPath = join(dir, `${label}.json`);
+          writeFileSync(cfgPath, JSON.stringify({
+            "mixed-port": 0,
+            mode: "rule",
+            tun: { enable: true, stack: "system", "auto-route": false, "auto-detect-interface": false },
+            proxies: [{ name: "N", type: "http", server: "proxy.example.com", port: 8080 }],
+            rules: [...rlist, "MATCH,DIRECT"],
+          }));
+          const res = Bun.spawnSync([detectedBinary, "-t", "-f", cfgPath, "-d", dir], { stdout: "pipe", stderr: "pipe" });
+          expect(res.exitCode).toBe(0);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
     expect(rules.some((rule) => rule.includes("firefox"))).toBe(true);
   });
 });
