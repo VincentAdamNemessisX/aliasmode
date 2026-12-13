@@ -6,12 +6,14 @@ import { createHash } from "node:crypto";
 import { ProfileStore } from "./store.ts";
 import { AutofillBridge } from "./autofill-bridge.ts";
 import type { ExitLocation } from "./geoip.ts";
+import type { ProxySpec } from "./types.ts";
 import { autofillExtensionDir } from "./autofill-extension.ts";
 import {
   BrowserLaunchError,
   Launcher as ProductionLauncher,
   buildWindowLabel,
   profileDisplayNo,
+  proxyProbeHops,
   collectLinuxProcessTree,
   createInFlightSnapshotReader,
   createFailureBackoffReader,
@@ -1918,6 +1920,33 @@ test("Darwin Firefox kernel argv rejects split and sibling profiles, bad generat
   expect(parseDarwinKernelExecutablePath(executable, 3)).toBeNull();
 });
 
+test("Darwin Firefox snapshot ignores unrelated macOS processes carrying --profile, --force-color-profile, or --start-stack-profiler", () => {
+  const identity = {
+    binaryPath: "/Applications/AliasMode.app/Contents/Resources/firefox/AliasMode.app/Contents/MacOS/aliasmode",
+    userDataDir: "/Users/test/profiles/p1",
+    ownerBinaryPath: "/Applications/AliasMode.app/Contents/Resources/playwright/node/node",
+    generation: "gen-real",
+  };
+  const raw = [
+    "  301 1 /Users/test/bin/rwi-mcp --profile /Users/test/profile.json",
+    "  302 1 /Applications/QQ.app/Contents/MacOS/QQ --force-color-profile=srgb",
+    "  303 1 /Applications/Vivaldi.app/Contents/MacOS/Vivaldi --start-stack-profiler",
+    `  304 1 ${identity.binaryPath} -profile ${identity.userDataDir}`,
+    `  305 1 ${identity.ownerBinaryPath} firefox-worker.mjs --aliasmode-firefox-owner=${identity.generation}`,
+  ].join("\n");
+  const queried: number[] = [];
+  const snapshot = parseDarwinFirefoxPsSnapshot(raw, (pid) => {
+    queried.push(pid);
+    if (pid === 304) return { executablePath: identity.binaryPath, argv: [identity.binaryPath, "-profile", identity.userDataDir] };
+    if (pid === 305) return { executablePath: identity.ownerBinaryPath, argv: [identity.ownerBinaryPath, "firefox-worker.mjs", `--aliasmode-firefox-owner=${identity.generation}`] };
+    // Simulate proc_pidpath=0 on unrelated binaries: must never be queried or poison incomplete.
+    return null;
+  });
+  expect(queried).toEqual([304, 305]);
+  expect(snapshot.incomplete).toBe(false);
+  expect(matchFirefoxProcesses(identity, snapshot)).toEqual({ browsers: [304], owners: [305] });
+});
+
 test("native Windows process structures decode into exact identity fields", () => {
   const entry = new Uint8Array(568);
   const entryView = new DataView(entry.buffer);
@@ -2398,6 +2427,120 @@ test("proxy relay failures do not expose upstream or target details through laun
     expect(output).not.toContain(secret);
   }
   await launcher.stop("k1d0cd11");
+  store.close();
+});
+
+test("start() refuses a closed proxy endpoint before spawning a browser", async () => {
+  const store = seeded();
+  // The reported shape: a local node port that stopped listening.
+  store.upsertProfile({ ...store.getProfile("k1d0cd11")!, proxy: { type: "http", host: "127.0.0.1", port: "28888", user: "", pass: "" } });
+  const f = fleet();
+  let spawned = 0;
+  const logs: string[] = [];
+  const launcher = new Launcher({
+    store,
+    binaryPath: "/fake/cloak",
+    dataRoot: testDataRoot(store),
+    portProbe: () => true,
+    spawn: (bin, args) => { spawned++; return f.spawn(bin, args); },
+    fetch: f.fetchFn,
+    ensureCookies: async () => ({ injected: false }),
+    navigate: async () => {},
+    labelWindow: async () => {},
+    killPid: async () => {},
+    browserClose: async () => false,
+    cdpReadyTimeoutMs: 1000,
+    proxyProbe: async () => "refused",
+    log: (message) => logs.push(message),
+  });
+
+  const failure = await launcher.start("k1d0cd11").then(() => null, (error: unknown) => error);
+  expect(failure).toBeInstanceOf(BrowserLaunchError);
+  expect((failure as BrowserLaunchError).preflightReason).toBe("proxy_unreachable");
+  expect(spawned).toBe(0);
+  // Exactly one probe, logged with host:port only (never credentials).
+  const endpointLines = logs.filter((line) => line.includes("not accepting connections ("));
+  expect(endpointLines).toHaveLength(1);
+  expect(endpointLines[0]).toContain("127.0.0.1:28888");
+  // Every refusal, not just server errors, leaves one countable line.
+  expect(logs.some((line) => /^launch_failed profile=[a-f0-9]{8} stage=launch:preflight:proxy_unreachable/.test(line))).toBe(true);
+  // Attribution via a short hash: the line itself never carries the profile id.
+  const launchFailed = logs.find((line) => line.startsWith("launch_failed"))!;
+  expect(launchFailed).not.toContain("k1d0cd11");
+  store.close();
+});
+
+test("a slow proxy handshake is inconclusive: warn, then open", async () => {
+  const store = seeded();
+  store.upsertProfile({ ...store.getProfile("k1d0cd11")!, proxy: { type: "http", host: "127.0.0.1", port: "28888", user: "", pass: "" } });
+  const f = fleet();
+  let spawned = 0;
+  const logs: string[] = [];
+  const launcher = new Launcher({
+    store,
+    binaryPath: "/fake/cloak",
+    dataRoot: testDataRoot(store),
+    portProbe: () => true,
+    spawn: (bin, args) => { spawned++; return f.spawn(bin, args); },
+    fetch: f.fetchFn,
+    ensureCookies: async () => ({ injected: false }),
+    navigate: async () => {},
+    labelWindow: async () => {},
+    killPid: async () => {},
+    browserClose: async () => false,
+    cdpReadyTimeoutMs: 1000,
+    proxyProbe: async () => "timeout",
+    log: (message) => logs.push(message),
+  });
+
+  await launcher.start("k1d0cd11");
+  expect(spawned).toBe(1);
+  expect(logs.some((line) => line.includes("proxy probe inconclusive") && line.includes("127.0.0.1:28888"))).toBe(true);
+  await launcher.stop("k1d0cd11");
+  store.close();
+});
+
+test("only plain TCP hops are probed; local-clash and Mihomo hops are skipped", () => {
+  const plain = { type: "http" as const, host: "10.0.0.1", port: "8080", user: "", pass: "" };
+  const transit = { type: "socks5" as const, host: "127.0.0.1", port: "1080", user: "", pass: "" };
+  const hops = proxyProbeHops({
+    ...plain,
+    preProxy: { ...transit, preProxy: { ...transit, mode: "local-clash" as const } },
+  });
+  expect(hops.map((hop) => `${hop.host}:${hop.port}`)).toEqual(["10.0.0.1:8080", "127.0.0.1:1080"]);
+  expect(proxyProbeHops({ ...plain, uri: "vless://abc@example:443", type: "vless" as ProxySpec["type"] })).toEqual([]);
+  expect(proxyProbeHops({ ...plain, mode: "local-clash" as const })).toEqual([]);
+  expect(proxyProbeHops(null)).toEqual([]);
+});
+
+test("launch proof expires: a started browser reads uncertain after the TTL", async () => {
+  const store = seeded();
+  const f = fleet();
+  const launcher = new Launcher({
+    store,
+    binaryPath: "/fake/cloak",
+    dataRoot: testDataRoot(store),
+    portProbe: () => true,
+    spawn: (bin, args) => f.spawn(bin, args),
+    fetch: f.fetchFn,
+    ensureCookies: async () => ({ injected: false }),
+    navigate: async () => {},
+    labelWindow: async () => {},
+    killPid: async () => {},
+    browserClose: async () => false,
+    cdpReadyTimeoutMs: 1000,
+    proxyProbe: async () => "open",
+    launchProofTtlMs: 10,
+  });
+
+  await launcher.start("k1d0cd11");
+  expect(launcher.launchSnapshot("k1d0cd11")).toEqual({ running: true, state: "running" });
+  await Bun.sleep(40);
+  expect(launcher.launchSnapshot("k1d0cd11")).toEqual({ running: false, state: "uncertain" });
+  // This fixture cannot confirm teardown: the row stays and must still read
+  // uncertain, never "running", once the proof is stale.
+  await launcher.stop("k1d0cd11");
+  expect(launcher.launchSnapshot("k1d0cd11")).toEqual({ running: false, state: "uncertain" });
   store.close();
 });
 
@@ -4782,6 +4925,8 @@ test("start() labels the window with '<name> · #<serial> — '", async () => {
     killPid: async () => {},
     browserClose: async () => false,
     cdpReadyTimeoutMs: 1000,
+    // SAMPLE's saved proxy is intentionally unreachable; this test is about the window label.
+    proxyProbe: async () => "open",
   });
   await launcher.start("k1d0cd11");
   const serial = store.getSerial("k1d0cd11");
@@ -6052,4 +6197,166 @@ test("Chromium 155 beta is refused on unsupported hosts before any download", as
   launcher.prefetchBrowserRuntimes([profile]);
   expect(downloads).toBe(0);
   store.close();
+});
+
+test("macOS branded AliasMode Chromium dual-verifies full-file SHA-256 and Mach-O code slice in one read, rejects forged manifest+binary, and preserves legacy unbranded survivors", async () => {
+  const { createHash } = await import("node:crypto");
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { dirname, join } = await import("node:path");
+  const {
+    ALIASMODE_CHROMIUM_BRAND_MANIFEST,
+    ALIASMODE_CHROMIUM_BRAND_NAME,
+    ALIASMODE_CHROMIUM_BUNDLE_ID,
+    ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
+    aliasmodeChromiumArchive,
+    aliasmodeChromiumExecutable,
+    machoCodeSliceSha256FromBuffer,
+  } = await import("./aliasmode-chromium.ts");
+
+  const makeMacho = (codeByte: number) => {
+    const headerSize = 32;
+    const segCmdSize = 72;
+    const sigCmdSize = 16;
+    const sizeofcmds = segCmdSize + sigCmdSize;
+    const code = Buffer.alloc(64, codeByte);
+    const sig = Buffer.from([1, 2, 3, 4]);
+    const dataoff = headerSize + sizeofcmds + code.length;
+    const buf = Buffer.alloc(dataoff + sig.length);
+    buf.writeUInt32LE(0xfeedfacf, 0);
+    buf.writeUInt32LE(2, 16);
+    buf.writeUInt32LE(sizeofcmds, 20);
+    buf.writeUInt32LE(0x19, headerSize);
+    buf.writeUInt32LE(segCmdSize, headerSize + 4);
+    buf.write("__LINKEDIT", headerSize + 8, "ascii");
+    buf.writeBigUInt64LE(4096n, headerSize + 32);
+    buf.writeBigUInt64LE(BigInt(sig.length), headerSize + 48);
+    const sigOff = headerSize + segCmdSize;
+    buf.writeUInt32LE(0x1d, sigOff);
+    buf.writeUInt32LE(sigCmdSize, sigOff + 4);
+    buf.writeUInt32LE(dataoff, sigOff + 8);
+    buf.writeUInt32LE(sig.length, sigOff + 12);
+    code.copy(buf, headerSize + sizeofcmds);
+    sig.copy(buf, dataoff);
+    return buf;
+  };
+
+  const runtimes = mkdtempSync(join(tmpdir(), "aliasmode-dualverify-"));
+  const mac = aliasmodeChromiumArchive("darwin");
+  const brandedExec = aliasmodeChromiumExecutable(runtimes, "darwin");
+  const brandedDir = join(runtimes, "chromium-155.0.8059.85-aliasmode.5-branded");
+  mkdirSync(dirname(brandedExec), { recursive: true });
+  const goodBin = makeMacho(0x55);
+  writeFileSync(brandedExec, goodBin);
+  const sealedSha = createHash("sha256").update(goodBin).digest("hex");
+  const syntheticSlice = machoCodeSliceSha256FromBuffer(goodBin, "goodBin");
+  writeFileSync(join(brandedDir, ALIASMODE_CHROMIUM_BRAND_MANIFEST), JSON.stringify({
+    version: 1,
+    displayName: ALIASMODE_CHROMIUM_BRAND_NAME,
+    bundleIdentifier: ALIASMODE_CHROMIUM_BUNDLE_ID,
+    sourceExecutableSha256: mac.executableSha256,
+    codeSliceSha256: ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
+    sealedExecutableSha256: sealedSha,
+  }));
+
+  // 1) Positive: single-read dual verification succeeds when both sealed SHA-256 and Mach-O code slice match.
+  const store = new ProfileStore(":memory:");
+  const logs: string[] = [];
+  const goodLauncher = new ProductionLauncher({
+    store,
+    dataRoot: testDataRoot(store),
+    hostPlatform: "darwin",
+    hostArch: "arm64",
+    chromiumRuntimeRoot: runtimes,
+    ensureAliasmodeChromium: async () => brandedExec,
+    expectedAliasmodeCodeSliceSha256: syntheticSlice,
+    log: (m) => logs.push(m),
+  });
+  const verified = await (goodLauncher as any).verifyConfiguredBinary(true, "aliasmode");
+  expect(verified.sha256).toBe(sealedSha);
+
+  // 2) Negative: forged manifest + tampered Mach-O binary matching sealedExecutableSha256 is rejected by hardcoded code-slice pin.
+  const badLogs: string[] = [];
+  const badLauncher = new ProductionLauncher({
+    store,
+    dataRoot: testDataRoot(store),
+    hostPlatform: "darwin",
+    hostArch: "arm64",
+    chromiumRuntimeRoot: runtimes,
+    ensureAliasmodeChromium: async () => brandedExec,
+    log: (m) => badLogs.push(m),
+  });
+  await expect((badLauncher as any).verifyConfiguredBinary(true, "aliasmode")).rejects.toThrow("Mach-O code slice mismatch");
+  expect(badLogs.some((l) => l.includes("binary_verification failed engine=aliasmode reason=macho_code_slice_mismatch"))).toBe(true);
+
+  // 2b) Negative: forged manifest matching a non-Mach-O binary logs reason=macho_parse_error; mismatched full hash fails first with hash_mismatch.
+  const nonMachoBin = Buffer.from("not-a-macho-executable");
+  writeFileSync(brandedExec, nonMachoBin);
+  const hashMismatchLogs: string[] = [];
+  const hashMismatchLauncher = new ProductionLauncher({
+    store,
+    dataRoot: testDataRoot(store),
+    hostPlatform: "darwin",
+    hostArch: "arm64",
+    chromiumRuntimeRoot: runtimes,
+    ensureAliasmodeChromium: async () => brandedExec,
+    log: (m) => hashMismatchLogs.push(m),
+  });
+  await expect((hashMismatchLauncher as any).verifyConfiguredBinary(true, "aliasmode")).rejects.toThrow("hash mismatch");
+  expect(hashMismatchLogs.some((l) => l.includes("binary_verification failed engine=aliasmode reason=hash_mismatch"))).toBe(true);
+
+  const nonMachoSha = createHash("sha256").update(nonMachoBin).digest("hex");
+  writeFileSync(join(brandedDir, ALIASMODE_CHROMIUM_BRAND_MANIFEST), JSON.stringify({
+    version: 1,
+    displayName: ALIASMODE_CHROMIUM_BRAND_NAME,
+    bundleIdentifier: ALIASMODE_CHROMIUM_BUNDLE_ID,
+    sourceExecutableSha256: mac.executableSha256,
+    codeSliceSha256: ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
+    sealedExecutableSha256: nonMachoSha,
+  }));
+  const parseErrLogs: string[] = [];
+  const parseErrLauncher = new ProductionLauncher({
+    store,
+    dataRoot: testDataRoot(store),
+    hostPlatform: "darwin",
+    hostArch: "arm64",
+    chromiumRuntimeRoot: runtimes,
+    ensureAliasmodeChromium: async () => brandedExec,
+    log: (m) => parseErrLogs.push(m),
+  });
+  await expect((parseErrLauncher as any).verifyConfiguredBinary(true, "aliasmode")).rejects.toThrow("64-bit Mach-O");
+  expect(parseErrLogs.some((l) => l.includes("binary_verification failed engine=aliasmode reason=macho_parse_error"))).toBe(true);
+
+  // Restore valid branded binary & manifest for survivor continuity assertions below.
+  writeFileSync(brandedExec, goodBin);
+  writeFileSync(join(brandedDir, ALIASMODE_CHROMIUM_BRAND_MANIFEST), JSON.stringify({
+    version: 1,
+    displayName: ALIASMODE_CHROMIUM_BRAND_NAME,
+    bundleIdentifier: ALIASMODE_CHROMIUM_BUNDLE_ID,
+    sourceExecutableSha256: mac.executableSha256,
+    codeSliceSha256: ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
+    sealedExecutableSha256: sealedSha,
+  }));
+
+  // 3) Survivor continuity: a live survivor launched from the legacy unbranded dir stays approved even while -branded exists beside it.
+  const legacyExec = join(runtimes, "chromium-155.0.8059.85-aliasmode.5", "Chromium.app", "Contents", "MacOS", "Chromium");
+  mkdirSync(dirname(legacyExec), { recursive: true });
+  writeFileSync(legacyExec, "legacy");
+  const legacyLaunch = {
+    profileId: "surv1",
+    engine: "chromium" as const,
+    pid: 12345,
+    debugPort: 9333,
+    ws: "ws://127.0.0.1:9333/devtools/browser/surv",
+    startedAt: Date.now(),
+    binaryPath: legacyExec,
+    binarySha256: mac.executableSha256,
+    userDataDir: join(runtimes, "ud"),
+    headless: false,
+  };
+  expect((goodLauncher as any).approvedBinarySha256("aliasmode", legacyLaunch)).toBe(mac.executableSha256);
+  // While a fresh launch (no existingLaunch) resolves to the new sealed branded SHA-256.
+  expect((goodLauncher as any).approvedBinarySha256("aliasmode")).toBe(sealedSha);
+  store.close();
+  rmSync(runtimes, { recursive: true, force: true });
 });

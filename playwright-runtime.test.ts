@@ -191,6 +191,8 @@ test("a background capture is refused as busy while six workers run, without spa
 
 test("worker timeout kills only the worker and waits for its exit", async () => {
   let killed = false;
+  let markKilled!: () => void;
+  const killedPromise = new Promise<void>((resolve) => { markKilled = resolve; });
   let resolveExit!: (code: number) => void;
   const exited = new Promise<number>((resolve) => { resolveExit = resolve; });
   let closeOutput!: () => void;
@@ -200,10 +202,18 @@ test("worker timeout kills only the worker and waits for its exit", async () => 
     spawn: () => ({
       stdin: { write() {}, end() {} },
       stdout, stderr: textStream(""), exited,
-      kill() { killed = true; closeOutput(); },
+      kill() { killed = true; closeOutput(); markKilled(); },
     }),
   }).then(() => null, (error) => error);
-  await Bun.sleep(10);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      killedPromise,
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, 500); }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
   expect(killed).toBe(true);
   resolveExit(137);
   expect(await result).toMatchObject({ code: "timeout" });

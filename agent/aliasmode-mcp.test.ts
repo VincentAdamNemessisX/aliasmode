@@ -15,7 +15,10 @@ async function capture(argv: string[]): Promise<{ output: string; exitCode: numb
     return { output, exitCode: typeof process.exitCode === "number" ? process.exitCode : undefined };
   } finally {
     process.stdout.write = originalWrite;
-    process.exitCode = originalExitCode;
+    // Bun latches a non-zero process.exitCode for the whole run. Restoring the
+    // previous undefined left the runner exiting 1 with "0 fail"; reset to 0 so
+    // a test that probes a failure path cannot fail the suite's exit status.
+    process.exitCode = originalExitCode ?? 0;
   }
 }
 

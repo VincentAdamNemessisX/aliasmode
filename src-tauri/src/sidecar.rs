@@ -21,7 +21,7 @@ use tokio::{sync::watch, time::timeout};
 const PROTOCOL: &str = "aliasmode-desktop-v1";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8 * 60);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(75);
 
 #[derive(Debug, Deserialize)]
 struct ReadyRecord {
@@ -425,6 +425,15 @@ pub async fn launch_and_verify(
                         let event = value.get("event").and_then(|value| value.as_str());
                         if protocol == Some(PROTOCOL) && nonce == Some(expected_nonce.as_str()) {
                             if event == Some("shutdown-complete") {
+                                if let Some(unconfirmed) = value
+                                    .get("unconfirmed")
+                                    .and_then(|value| value.as_u64())
+                                    .filter(|&count| count > 0)
+                                {
+                                    eprintln!(
+                                        "AliasMode sidecar shutdown completed with {unconfirmed} unconfirmed browser(s)"
+                                    );
+                                }
                                 cleanup_confirmed.store(true, Ordering::Release);
                                 status.send_replace(ChildStatus::ShutdownComplete);
                             } else if event == Some("shutdown-failed") {

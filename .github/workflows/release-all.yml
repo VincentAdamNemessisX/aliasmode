@@ -7,10 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (defaults to v<version> from src-tauri/tauri.conf.json)
+        description: Release tag (defaults to v<version> from src-tauri/tauri.conf.json; pass "dry-run" or set dry_run=true to skip publishing)
         required: false
         default: ""
         type: string
+      dry_run:
+        description: Build and upload all platform artifacts without publishing a GitHub Release
+        required: false
+        default: false
+        type: boolean
       prerelease:
         description: Mark GitHub Release as prerelease
         required: false
@@ -297,7 +302,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [windows, macos, linux]
-    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !(github.event_name == 'workflow_dispatch' && (inputs.dry_run == true || inputs.tag == 'dry-run')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -373,6 +378,10 @@ jobs:
           else
             tag="v$version"
           fi
+          if [[ ! "$tag" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "Refusing to publish non-version tag: $tag" >&2
+            exit 1
+          fi
 
           mkdir -p release-assets
           cp "staging/windows/AliasMode_${version}_x64-setup.exe" release-assets/
@@ -440,9 +449,9 @@ jobs:
             "release-assets/SHA256SUMS-linux.txt"
           )
 
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" --title "AliasMode ${version}" --notes-file release-notes.md
-            gh release upload "$tag" --clobber "${assets[@]}"
+          if gh release view -- "$tag" >/dev/null 2>&1; then
+            gh release edit --title "AliasMode ${version}" --notes-file release-notes.md -- "$tag"
+            gh release upload --clobber -- "$tag" "${assets[@]}"
           else
             flags=(--title "AliasMode ${version}" --notes-file release-notes.md)
             if ! git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
@@ -451,7 +460,7 @@ jobs:
             if [[ "$INPUT_PRERELEASE" == "true" ]]; then
               flags+=(--prerelease)
             fi
-            gh release create "$tag" "${flags[@]}" "${assets[@]}"
+            gh release create "${flags[@]}" -- "$tag" "${assets[@]}"
           fi
 
-          gh release view "$tag" --json tagName,url,assets --jq '{tagName, url, count: (.assets | length), assets: [.assets[] | {name, size}]}'
+          gh release view --json tagName,url,assets --jq '{tagName, url, count: (.assets | length), assets: [.assets[] | {name, size}]}' -- "$tag"

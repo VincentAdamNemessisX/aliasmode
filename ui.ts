@@ -9,6 +9,7 @@
  * no password, 2FA, cookie values, or proxy credentials.
  */
 
+import { createHash } from "node:crypto";
 import { BrowserLaunchError, defaultSetCookies, launchIdentityChanged, type Launcher } from "./launcher.ts";
 import type { ProfileStore } from "./store.ts";
 import type { AppConfigStore } from "./app-config.ts";
@@ -122,6 +123,12 @@ export interface UiProfile {
   /** Operator-chosen "custom NO.", or "" when the serial is used instead. */
   customNo: string;
   running: boolean;
+  /**
+   * Certified lifecycle state. `uncertain` means a launch row exists but this
+   * manager cannot prove the browser is alive right now: render it without an
+   * Open or Close action instead of claiming the profile is open.
+   */
+  state: "running" | "uncertain" | "closed";
   /** The open browser runs with an older proxy or fingerprint than the saved one. */
   restartPending?: boolean;
   /** Cookies added while the profile was closed; the next start sets them. */
@@ -143,6 +150,30 @@ function resolveManualPreProxyType(rawType: unknown, rawValue: unknown): unknown
   if (!trimmed || /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return rawType;
   const candidate = String(rawType ?? "").trim().toLowerCase();
   return normalizeMihomoScheme(candidate) ? "http" : rawType;
+}
+
+export const UNCERTAIN_CAPTURE_TIMEOUT_MS = 2_000;
+
+function shortProfileHash(profileId: string): string {
+  return createHash("sha256").update(profileId).digest("hex").slice(0, 8);
+}
+
+async function boundedCaptureSession(
+  launcher: Pick<Launcher, "captureLocalSession">,
+  profileId: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      launcher.captureLocalSession(profileId).then(() => true).catch(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function profileEngine(profile: unknown): "chromium" | "firefox" {
@@ -168,12 +199,20 @@ function openResponse(
 /**
  * Map the store into redacted UiProfiles joined with running state.
  */
-export function listUiProfiles(store: ProfileStore): UiProfile[] {
+export function listUiProfiles(
+  store: ProfileStore,
+  readLaunch: (profileId: string) => { running: boolean; state: "running" | "uncertain" | "closed" } =
+    (profileId) => {
+      const launch = store.getLaunch(profileId);
+      return launch ? { running: true, state: "running" } : { running: false, state: "closed" };
+    },
+): UiProfile[] {
   const launches = new Map(store.listLaunches().map((l) => [l.profileId, l]));
   const meta = store.listProfileMeta();
   const pendingCookies = store.pendingCookieCounts();
   return store.listProfiles().map((p) => {
     const l = launches.get(p.id);
+    const status = readLaunch(p.id);
     return {
       id: p.id,
       name: p.name,
@@ -194,10 +233,13 @@ export function listUiProfiles(store: ProfileStore): UiProfile[] {
       lastOpenAt: meta.get(p.id)?.lastOpenAt ?? 0,
       customNo: p.customNo ?? "",
       mobilePersona: isMobileUserAgent(p.ua),
-      running: !!l,
+      running: status.running,
+      state: status.state,
       ...(l && launchIdentityChanged(p, l) ? { restartPending: true } : {}),
       ...(pendingCookies.get(p.id) ? { pendingCookieCount: pendingCookies.get(p.id) } : {}),
-      ...(profileEngine(p) === "chromium" ? { debugPort: l?.debugPort } : {}),
+      // Only a certified browser advertises its control port: an uncertain row must
+      // not hand the UI an endpoint it never proved alive.
+      ...(profileEngine(p) === "chromium" && status.running ? { debugPort: l?.debugPort } : {}),
       startedAt: l?.startedAt,
       fpVerdict: p.fpVerdict ?? null,
       fpCapturedAt: p.fpObserved?.capturedAt ?? "",
@@ -831,8 +873,24 @@ export async function handleUiRequest(
 
   if (pathname === "/ui/api/profiles" && req.method === "GET") {
     try {
+      // Partial launcher doubles (tests, embedded hosts) may not implement the
+      // proof ledger; fall back to the row so the roster still answers.
+      const launchStatus = (profileId: string): { running: boolean; state: "running" | "uncertain" | "closed" } => {
+        const snapshot = (launcher as { launchSnapshot?: (id: string) => { running: boolean; state: "running" | "uncertain" | "closed" } }).launchSnapshot?.(profileId);
+        if (snapshot) return snapshot;
+        return store.getLaunch(profileId)
+          ? { running: true, state: "running" }
+          : { running: false, state: "closed" };
+      };
+      // Probe live CDP ports and clear stale launch rows first: a crash or an
+      // external debug-port teardown leaves the row in SQLite, which would
+      // otherwise show "running" forever and hide the Open action.
       await launcher.reconcileOrphans();
-      return Response.json({ profiles: listUiProfiles(store), groups: store.listGroups(), folders: store.listFolders() });
+      return Response.json({
+        profiles: listUiProfiles(store, launchStatus),
+        groups: store.listGroups(),
+        folders: store.listFolders(),
+      });
     } catch (error) {
       return Response.json(
         { ok: false, error: `profile roster failed: ${msg(error)}` },
@@ -1658,9 +1716,19 @@ export async function handleUiRequest(
       }
       if (action[2] === "close") {
         const launch = store.getLaunch(id);
-        await launcher.captureLocalSession(id);
+        // A browser whose owner stopped answering must not hold Close while the
+        // session capture waits for a reply that never comes. Bound the capture
+        // for uncertain launches and let the exact teardown path take over.
+        const state = launcher.launchSnapshot?.(id)?.state;
+        const isUncertain = !!launch && state === "uncertain";
+        if (isUncertain) {
+          const captured = await boundedCaptureSession(launcher, id, UNCERTAIN_CAPTURE_TIMEOUT_MS);
+          if (!captured) console.error(`capture_skipped profile=${shortProfileHash(id)} reason=uncertain_timeout`);
+        } else {
+          await launcher.captureLocalSession(id);
+        }
         return (await launcher.stop(id, launch ?? undefined))
-          ? Response.json({ ok: true })
+          ? Response.json({ ok: true, ...(isUncertain ? { reclaimed: true } : {}) })
           : Response.json({ ok: false, error: "browser teardown unconfirmed" }, { status: 500 });
       }
       const r = await launcher.clearCache(id);

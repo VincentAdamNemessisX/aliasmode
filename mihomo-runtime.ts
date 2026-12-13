@@ -55,6 +55,11 @@ import {
 } from "./mihomo-uri.ts";
 import { extractZipTo } from "./unzip.ts";
 import type { ProxyRelay, RelayOptions } from "./proxy-relay.ts";
+import {
+  PROXY_AUTH_CIRCUIT_OPEN_RESPONSE,
+  ProxyAuthCircuitBreaker,
+  isMihomoAuthFailureLine,
+} from "./proxy-auth-breaker.ts";
 import type { ProxySpec } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -171,7 +176,7 @@ function findInPath(name: string): string | null {
 function isExecutableFile(candidate: string, platform: NodeJS.Platform): boolean {
   const st = statSync(candidate, { throwIfNoEntry: false });
   if (!st || !st.isFile()) return false;
-  if (platform === "win32") return true;
+  if (platform === "win32" || process.platform === "win32") return true;
   return (st.mode & 0o111) !== 0;
 }
 
@@ -1484,6 +1489,134 @@ export interface MihomoRelayOptions extends RelayOptions {
   allowLoopbackTargets?: boolean;
 }
 
+const HTTP_METHOD_PREFIX_RE = /^(?:CONNECT|GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH)\s/i;
+
+function hasAuthCapableHop(hops: ProxySpec[]): boolean {
+  return hops.some((hop) => hop.type === "http" || hop.type === "https" || hop.type === "socks5");
+}
+
+interface LoopbackBreakerGate {
+  port: number;
+  severActive(): void;
+  close(): void;
+}
+
+/**
+ * Lightweight loopback TCP gate in front of Mihomo's internal mixed-port.
+ * On the healthy path it is a raw socket pipe (zero HTTP/SOCKS5 overhead);
+ * when Mihomo reports repeated upstream 407 / auth failures and the circuit
+ * breaker opens, active sockets are severed and subsequent browser connections
+ * are fast-failed locally with HTTP 502 without dialing Mihomo or the upstream.
+ */
+function startLoopbackBreakerGate(
+  mihomoPort: number,
+  breaker: ProxyAuthCircuitBreaker,
+  bindPort = 0,
+): Promise<LoopbackBreakerGate> {
+  const activeSockets = new Set<net.Socket>();
+  const track = (socket: net.Socket): net.Socket => {
+    activeSockets.add(socket);
+    socket.once("close", () => activeSockets.delete(socket));
+    return socket;
+  };
+  const severActive = () => {
+    for (const socket of activeSockets) socket.destroy();
+    activeSockets.clear();
+  };
+
+  const server = net.createServer((client) => {
+    track(client);
+    client.on("error", () => client.destroy());
+    const permit = breaker.tryAcquire();
+    if (!permit.allowed) {
+      let replied = false;
+      const rejectNow = (firstChunk?: Buffer) => {
+        if (replied || client.destroyed) return;
+        replied = true;
+        clearTimeout(peekTimer);
+        if (firstChunk && HTTP_METHOD_PREFIX_RE.test(firstChunk.subarray(0, 16).toString("latin1"))) {
+          client.end(PROXY_AUTH_CIRCUIT_OPEN_RESPONSE);
+        } else {
+          client.destroy();
+        }
+      };
+      const peekTimer = setTimeout(() => rejectNow(), 40);
+      peekTimer.unref?.();
+      client.once("data", (chunk: Buffer) => rejectNow(chunk));
+      return;
+    }
+
+    let probeSettled = false;
+    const settleProbe = () => {
+      if (probeSettled) return;
+      probeSettled = true;
+      if (permit.probe) breaker.releaseProbeWithoutOutcome();
+    };
+
+    const upstream = track(net.connect({ host: "127.0.0.1", port: mihomoPort }));
+    upstream.on("error", () => {
+      settleProbe();
+      client.destroy();
+    });
+    client.once("close", () => {
+      settleProbe();
+      upstream.destroy();
+    });
+    upstream.once("close", () => {
+      settleProbe();
+      client.destroy();
+    });
+
+    if (permit.probe) {
+      let probeBuf = Buffer.alloc(0);
+      const onProbeData = (chunk: Buffer) => {
+        if (probeSettled || breaker.isOpen()) {
+          upstream.removeListener("data", onProbeData);
+          return;
+        }
+        probeBuf = Buffer.concat([probeBuf, chunk.subarray(0, Math.max(0, 24 - probeBuf.length))]);
+        const socksOk = probeBuf.length >= 2 && probeBuf[0] === 0x05 && probeBuf[1] === 0x00;
+        const head = probeBuf.toString("latin1");
+        const httpOk = /^HTTP\/\d(?:\.\d)?\s+[23]\d\d(?:\s|$)/i.test(head);
+        if (httpOk || socksOk) {
+          probeSettled = true;
+          upstream.removeListener("data", onProbeData);
+          breaker.recordSuccess();
+          return;
+        }
+        if (probeBuf.length >= 24) {
+          upstream.removeListener("data", onProbeData);
+        }
+      };
+      upstream.on("data", onProbeData);
+    }
+
+    client.pipe(upstream);
+    upstream.pipe(client);
+  });
+
+  return new Promise((resolve, reject) => {
+    const onErr = (err: Error) => reject(err);
+    server.once("error", onErr);
+    server.listen(bindPort, "127.0.0.1", () => {
+      server.removeListener("error", onErr);
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      let closed = false;
+      resolve({
+        port,
+        severActive,
+        close: () => {
+          if (closed) return;
+          closed = true;
+          severActive();
+          server.close();
+        },
+      });
+    });
+  });
+}
+
 /**
  * Start a managed, isolated Mihomo sidecar for `proxy` (supports all Mihomo protocols
  * and multi-hop `preProxy` chains), exposing a local loopback HTTP+SOCKS5 port.
@@ -1514,6 +1647,7 @@ export async function startMihomoRelay(
   }
 
   const hops = flattenProxyChain(proxy);
+  const useAuthGate = hasAuthCapableHop(hops);
   const outermostIsLoopback = hops.length > 0 && isLoopbackServerHost(hops[0]!.host);
   const [predefinedHosts, tunDetect] = await Promise.all([
     preResolveEntryHost(proxy, { allowLoopbackTargets: opts.allowLoopbackTargets }),
@@ -1523,7 +1657,7 @@ export async function startMihomoRelay(
   ]);
 
   const fixedPort = opts.port && opts.port > 0 ? opts.port : 0;
-  const maxAttempts = fixedPort > 0 ? 1 : MAX_PORT_BIND_RETRIES;
+  const maxAttempts = fixedPort > 0 && !useAuthGate ? 1 : MAX_PORT_BIND_RETRIES;
   const secrets = collectProxySecrets(proxy);
   const runsBase = mihomoRunsBaseDir();
   mkdirSync(runsBase, { recursive: true });
@@ -1534,14 +1668,14 @@ export async function startMihomoRelay(
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     // Validate & build config BEFORE reserving a port or touching disk (P1-4 fix).
-    const baseConfig = buildMihomoConfig(proxy, fixedPort > 0 ? fixedPort : 1080, {
+    const baseConfig = buildMihomoConfig(proxy, fixedPort > 0 && !useAuthGate ? fixedPort : 1080, {
       predefinedHosts,
       interfaceName: opts.interfaceName ?? (tunDetect.tunActive ? tunDetect.physicalInterface : undefined),
       allowLoopbackTargets: opts.allowLoopbackTargets,
     });
     let ownedPort = false;
     let port: number;
-    if (fixedPort > 0) {
+    if (fixedPort > 0 && !useAuthGate) {
       port = fixedPort;
       if (!reservedLoopbackPorts.has(port)) {
         reservedLoopbackPorts.add(port);
@@ -1552,6 +1686,8 @@ export async function startMihomoRelay(
       ownedPort = true;
     }
     const config = { ...baseConfig, "mixed-port": port };
+    const authBreaker = useAuthGate ? new ProxyAuthCircuitBreaker({ ...opts.authBreaker, log }) : null;
+    let gate: LoopbackBreakerGate | null = null;
 
     let tempDir = "";
     let configPath = "";
@@ -1604,6 +1740,14 @@ export async function startMihomoRelay(
         if (!listeningReady && listeningPortPattern.test(rawLine)) {
           listeningReady = true;
         }
+        // Classify auth failures before suppressing routine `level=info` lines so a
+        // Mihomo build logging `HTTP need auth` at info level still trips the breaker.
+        if (authBreaker && isMihomoAuthFailureLine(rawLine)) {
+          const alreadyOpen = authBreaker.isOpen();
+          const tripped = authBreaker.recordAuthFailure("mihomo_auth");
+          if (tripped) gate?.severActive();
+          if (alreadyOpen || tripped) return;
+        }
         // Suppress routine `level=info` lines (including traffic logs) while always forwarding warnings/errors/fatal.
         if (/\blevel=info\b/i.test(rawLine) && !wasBindError) return;
         const clean = sanitizeMihomoLogLine(rawLine, secrets);
@@ -1649,6 +1793,7 @@ export async function startMihomoRelay(
     const close = (syncExit = false) => {
       if (closed) return;
       closed = true;
+      gate?.close();
       // Synchronously unlink plaintext config.json immediately on close/failure (P3-1 fix).
       if (configPath) {
         try { unlinkSync(configPath); } catch {}
@@ -1682,6 +1827,10 @@ export async function startMihomoRelay(
         // Require THIS child instance to confirm listening on `port` before SOCKS5 probing or unlinking config.json (P1-4 fix).
         if (listeningReady && await probeMihomoLoopbackPort(port) && !wasBindError && !exited && child.exitCode === null) {
           try { unlinkSync(configPath); } catch {}
+          if (authBreaker) {
+            gate = await startLoopbackBreakerGate(port, authBreaker, fixedPort);
+            return { port: gate.port, close };
+          }
           return { port, close };
         }
         await Promise.race([Bun.sleep(25), exitPromise]);

@@ -85,17 +85,17 @@ describe("3-mode local network & Local Clash routing", () => {
       runtimesRoot: "D:\\aliasmode\\runtimes",
     };
     const ruleList = buildClashTunRuleList("D:\\aliasmode", winOpts);
-    expect(ruleList).toHaveLength(3);
+    expect(ruleList).toHaveLength(4);
 
     const extractedRegexes: RegExp[] = [];
-    for (const rule of ruleList) {
+    for (const [idx, rule] of ruleList.entries()) {
       expect(rule.startsWith("AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,")).toBe(true);
       expect(rule.endsWith(")),DIRECT")).toBe(true);
       const inner = rule.slice("AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,".length, -")),DIRECT".length);
       // Must contain zero nested parentheses (no (?i), no (chrome|firefox), etc.)
       expect(inner).not.toContain("(");
       expect(inner).not.toContain(")");
-      expect(inner.startsWith("^[Dd]:\\\\")).toBe(true);
+      if (idx < 3) expect(inner.startsWith("^[Dd]:\\\\")).toBe(true);
       extractedRegexes.push(new RegExp(inner));
     }
 
@@ -112,22 +112,28 @@ describe("3-mode local network & Local Clash routing", () => {
     expect(extractedRegexes[2]!.test("d:\\aliasmode\\runtimes\\camoufox\\firefox.exe")).toBe(true);
     expect(extractedRegexes[2]!.test("D:\\aliasmode\\runtimes\\chromium-155\\chrome.exe")).toBe(false);
 
+    // Bundled AliasMode Firefox rule covers installed firefox\aliasmode.exe on any drive
+    expect(extractedRegexes[3]!.test("C:\\Users\\me\\AppData\\Local\\AliasMode\\firefox\\aliasmode.exe")).toBe(true);
+    expect(extractedRegexes[3]!.test("D:\\aliasmode\\firefox\\aliasmode.exe")).toBe(true);
+    expect(extractedRegexes[3]!.test("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")).toBe(false);
+
     // Paths containing literal parentheses must escape them as \x28 / \x29 without emitting nested parens
     const parenRules = buildClashTunRuleList("C:\\Program Files (x86)\\AliasMode", {
       platform: "win32",
       browserRoot: "C:\\Program Files (x86)\\AliasMode\\browser",
       runtimesRoot: "C:\\Program Files (x86)\\AliasMode\\runtimes",
+      firefoxBinaryPath: "C:\\Program Files (x86)\\AliasMode\\firefox\\aliasmode.exe",
     });
-    for (const rule of parenRules) {
+    for (const [idx, rule] of parenRules.entries()) {
       const inner = rule.slice("AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,".length, -")),DIRECT".length);
       expect(inner).not.toContain("(");
       expect(inner).not.toContain(")");
-      expect(inner).toContain("\\x28x86\\x29");
+      if (idx !== 3) expect(inner).toContain("\\x28x86\\x29");
     }
     const parenChromeInner = parenRules[1]!.slice("AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,".length, -")),DIRECT".length);
     expect(new RegExp(parenChromeInner).test("c:\\Program Files (x86)\\AliasMode\\runtimes\\chromium\\chrome.exe")).toBe(true);
 
-    // YAML output includes all 3 wrapped rules and no (?i) or (chrome|firefox)
+    // YAML output includes all wrapped rules and no (?i) or (chrome|firefox)
     const yaml = buildClashTunRules("D:\\aliasmode", winOpts);
     expect(yaml).not.toContain("(?i)");
     expect(yaml).not.toContain("(chrome|firefox)");
@@ -152,7 +158,7 @@ describe("3-mode local network & Local Clash routing", () => {
       browserRoot: "/opt/aliasmode/browser",
       runtimesRoot: "/opt/aliasmode/runtimes",
     });
-    expect(posixRules).toHaveLength(4);
+    expect(posixRules).toHaveLength(5);
     for (const rule of posixRules) {
       const inner = rule.slice("AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,".length, -")),DIRECT".length);
       expect(inner).not.toContain("(");

@@ -19,7 +19,9 @@ import {
 } from "./proxy.ts";
 import { parseMihomoUri, sanitizeMihomoProxyEntry, isPrivateOrReservedHost, isTunFakeIp, isLoopbackServerHost } from "./mihomo-uri.ts";
 import { buildMihomoConfig, flattenProxyChain } from "./mihomo-config.ts";
-import { buildClashTunRuleList, normalizeLocalClashUrl, readLocalNetworkSettings, redactLocalNetworkSettings } from "./local-network.ts";
+import { buildClashTunRuleList, normalizeLocalClashUrl, readLocalNetworkSettings, redactLocalNetworkSettings, setLocalNetworkStateRoot, writeLocalNetworkSettings } from "./local-network.ts";
+import { AgentControlSession, AGENT_CONTROL_PROTOCOL } from "./agent-control.ts";
+import { LifecycleAdmissionController } from "./lifecycle-admission.ts";
 import { Launcher, launchPersona, launchedProfile, needsProxyRelay } from "./launcher.ts";
 import { resolveSafeUpstreamTarget } from "./proxy-relay.ts";
 import { buildNewProfile } from "./create.ts";
@@ -640,6 +642,61 @@ describe("Mihomo config builder & real sidecar relay", () => {
     const rules = buildClashTunRuleList("/tmp/aliasmode-state", { platform: "linux", includeHostExternalBinary: false });
     expect(rules.some((rule) => rule.includes("IN-TYPE,TUN") && rule.includes("mihomo"))).toBe(true);
     expect(rules.some((rule) => rule.includes("chrome"))).toBe(true);
+    const extractPathRegex = (rule: string) => {
+      const m = rule.match(/\(PROCESS-PATH-REGEX,([^)]+)\)/);
+      return m ? new RegExp(m[1]!) : null;
+    };
+    const matchesAny = (list: string[], candidate: string) =>
+      list.some((r) => extractPathRegex(r)?.test(candidate) === true);
+
+    // Bundled AliasMode Firefox paths must match TUN bypass rules on all three platforms (PR #8 P2-1 / P2-2 / P3-1)
+    expect(matchesAny(rules, "/usr/lib/AliasMode/firefox/aliasmode")).toBe(true);
+    const customMacFf = "/opt/custom/browser/firefox-darwin-arm64-abc/AliasMode.app/Contents/MacOS/aliasmode";
+    const macRules = buildClashTunRuleList("/Users/Doe, John/Library/Application Support/com.aliasmode.desktop", {
+      platform: "darwin",
+      includeHostExternalBinary: false,
+      firefoxBinaryPath: customMacFf,
+    });
+    expect(matchesAny(macRules, "/Applications/AliasMode.app/Contents/Resources/firefox/AliasMode.app/Contents/MacOS/aliasmode")).toBe(true);
+    expect(matchesAny(macRules, "/Users/Doe, John/Library/Application Support/com.aliasmode.desktop/runtimes/chromium-155.0.8059.85-aliasmode.5-branded/Chromium.app/Contents/MacOS/Chromium")).toBe(true);
+    expect(matchesAny(macRules, customMacFf)).toBe(true);
+    // Comma & control chars must be hex-escaped (no raw "," or "\n" breaking Mihomo rule/YAML parsing)
+    expect(macRules.some((r) => r.includes("Doe\\x2c John"))).toBe(true);
+    const ctrlRules = buildClashTunRuleList("/Users/a, b\nc/state", {
+      platform: "darwin",
+      includeHostExternalBinary: false,
+    });
+    expect(ctrlRules.every((r) => !r.includes("\n") && !r.includes("\r"))).toBe(true);
+    expect(ctrlRules.some((r) => r.includes("a\\x2c b\\x0ac"))).toBe(true);
+
+    const winRules = buildClashTunRuleList("\\\\?\\C:/Users/Smith, Jane/AppData/Roaming/com.aliasmode.desktop", {
+      platform: "win32",
+      includeHostExternalBinary: false,
+      firefoxBinaryPath: "\\\\?\\D:/Tools/MyAlias/firefox-win/aliasmode.exe",
+    });
+    expect(matchesAny(winRules, "C:\\Users\\Smith, Jane\\AppData\\Local\\AliasMode\\firefox\\aliasmode.exe")).toBe(true);
+    expect(matchesAny(winRules, "d:\\Tools\\MyAlias\\firefox-win\\aliasmode.exe")).toBe(true);
+    expect(winRules.some((r) => r.includes("Smith\\x2c Jane"))).toBe(true);
+    // Validate every platform's rules (including comma & newline-escaped paths) against real Mihomo when available
+    if (detectedBinary && existsSync(detectedBinary)) {
+      const dir = mkdtempSync(join(tmpdir(), "aliasmode-tun-rules-"));
+      try {
+        for (const [label, rlist] of [["darwin", macRules], ["darwin-ctrl", ctrlRules], ["linux", rules], ["win32", winRules]] as const) {
+          const cfgPath = join(dir, `${label}.json`);
+          writeFileSync(cfgPath, JSON.stringify({
+            "mixed-port": 0,
+            mode: "rule",
+            tun: { enable: true, stack: "system", "auto-route": false, "auto-detect-interface": false },
+            proxies: [{ name: "N", type: "http", server: "proxy.example.com", port: 8080 }],
+            rules: [...rlist, "MATCH,DIRECT"],
+          }));
+          const res = Bun.spawnSync([detectedBinary, "-t", "-f", cfgPath, "-d", dir], { stdout: "pipe", stderr: "pipe" });
+          expect(res.exitCode).toBe(0);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
     expect(rules.some((rule) => rule.includes("firefox"))).toBe(true);
   });
 });
@@ -2257,5 +2314,245 @@ describe("Core Mihomo security, SSRF, split-brain & regression coverage", () => 
       }
     },
     25_000,
+  );
+
+  test(
+    "startMihomoRelay bounds upstream HTTP 407 retry storm via loopback circuit breaker",
+    async () => {
+      const mihomoBin = resolveMihomoBinary();
+      if (!mihomoBin) return;
+
+      let upstream407Hits = 0;
+      const rejectingProxy = net.createServer((sock) => {
+        sock.once("data", () => {
+          upstream407Hits += 1;
+          sock.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\n\r\n");
+        });
+        sock.on("error", () => sock.destroy());
+      });
+      await new Promise<void>((resolve) => rejectingProxy.listen(0, "127.0.0.1", () => resolve()));
+      const rejectPort = (rejectingProxy.address() as net.AddressInfo).port;
+
+      const logs: string[] = [];
+      const relay = await startMihomoRelay(
+        { type: "http", host: "127.0.0.1", port: String(rejectPort), user: "u", pass: "wrong-mihomo-pass" },
+        {
+          allowLoopbackTargets: true,
+          startupTimeoutMs: 8_000,
+          log: (m) => logs.push(m),
+          authBreaker: { failureThreshold: 3, cooldownMs: 30_000 },
+        },
+      );
+      try {
+        const exchange = (port: number) => new Promise<string>((resolve) => {
+          const sock = net.connect({ host: "127.0.0.1", port });
+          let out = Buffer.alloc(0);
+          sock.on("connect", () => sock.write("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"));
+          sock.on("data", (d: Buffer) => { out = Buffer.concat([out, d]); });
+          sock.on("close", () => resolve(out.toString("latin1")));
+          sock.on("error", () => resolve(out.toString("latin1")));
+          setTimeout(() => { sock.destroy(); resolve(out.toString("latin1")); }, 2_000);
+        });
+
+        for (let i = 0; i < 6; i++) {
+          await exchange(relay.port);
+          if (!logs.some((l) => l.includes("proxy_auth_breaker state=open"))) {
+            await Bun.sleep(60);
+          }
+        }
+        // Circuit breaker must have tripped; record upstream hits once open, then fire 6 more
+        // requests and prove zero additional upstream dials occur while open.
+        expect(logs.some((l) => l.includes("proxy_auth_breaker state=open"))).toBe(true);
+        const hitsAfterTrip = upstream407Hits;
+        const postTripReplies: string[] = [];
+        for (let i = 0; i < 6; i++) {
+          postTripReplies.push(await exchange(relay.port));
+        }
+        expect(upstream407Hits).toBe(hitsAfterTrip);
+        expect(hitsAfterTrip).toBeLessThanOrEqual(8);
+        expect(logs.join("\n")).not.toContain("wrong-mihomo-pass");
+        expect(postTripReplies.every((r) => r.startsWith("HTTP/1.1 502 Bad Gateway") && r.includes("circuit open"))).toBe(true);
+      } finally {
+        relay.close();
+        rejectingProxy.close();
+      }
+    },
+    20_000,
+  );
+
+  test.skipIf(!detectedBinary || !existsSync(detectedBinary))(
+    "MCP first-class preProxyMode (local-clash live 2-hop traffic + node preProxyUri mihomo -t validation)",
+    async () => {
+      const startConnectProxy = (name: string, seen: string[]) =>
+        new Promise<{ port: number; close(): void }>((resolve) => {
+          const server = net.createServer((client) => {
+            client.on("error", () => client.destroy());
+            let buf = Buffer.alloc(0);
+            const onData = (chunk: Buffer) => {
+              buf = Buffer.concat([buf, chunk]);
+              const end = buf.indexOf("\r\n\r\n");
+              if (end < 0) return;
+              client.off("data", onData);
+              const head = buf.subarray(0, end).toString("latin1");
+              const rest = buf.subarray(end + 4);
+              const first = head.split("\r\n")[0] ?? "";
+              const match = first.match(/^CONNECT\s+([^:\s]+):(\d+)\s+HTTP/i);
+              if (!match) { client.destroy(); return; }
+              seen.push(`${name}->${match[1]}:${match[2]}`);
+              const target = net.connect({ host: match[1]!, port: Number(match[2]!) }, () => {
+                client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+                if (rest.length) target.write(rest);
+                target.pipe(client);
+                client.pipe(target);
+              });
+              target.on("error", () => client.destroy());
+              client.on("close", () => target.destroy());
+              target.on("close", () => client.destroy());
+            };
+            client.on("data", onData);
+          });
+          server.listen(0, "127.0.0.1", () => {
+            const addr = server.address() as AddressInfo;
+            resolve({ port: addr.port, close: () => server.close() });
+          });
+        });
+
+      const stateRoot = mkdtempSync(join(tmpdir(), "aliasmode-mcp-preproxy-live-"));
+      const origin = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () => Response.json({ ok: true, chained: "local-clash" }),
+      });
+      const seen: string[] = [];
+      const localClash = await startConnectProxy("local-clash", seen);
+      const landing = await startConnectProxy("landing", seen);
+      const store = new ProfileStore(":memory:");
+      let relay: Awaited<ReturnType<typeof startMihomoRelay>> | null = null;
+      try {
+        setLocalNetworkStateRoot(stateRoot);
+        writeLocalNetworkSettings({ localClashUrl: `http://127.0.0.1:${localClash.port}` });
+        const fakeLauncher = {
+          reconcileOrphans: async () => {},
+          statusOf: async () => ({ running: false, state: "closed" as const }),
+          active: async () => false,
+          activeSummary: async () => [],
+          activeSnapshot: async () => ({ running: new Set<string>(), uncertain: new Set<string>(), entries: [] }),
+        } as unknown as Launcher;
+        const session = new AgentControlSession({
+          launcher: fakeLauncher,
+          store,
+          admission: new LifecycleAdmissionController(),
+          timezoneFetch: async () => new Response(JSON.stringify({ timezone: "UTC" }), { status: 200 }),
+        });
+
+        // 1) MCP profiles.create with first-class preProxyMode:"local-clash" drives real 2-hop CONNECT traffic
+        const createdLocal = await session.enqueue(JSON.stringify({
+          protocol: AGENT_CONTROL_PROTOCOL,
+          id: 1,
+          method: "profiles.create",
+          params: {
+            input: {
+              name: "MCP-LocalClash-Chain",
+              proxy: { type: "http", host: "127.0.0.1", port: String(landing.port), user: "", pass: "" },
+            },
+            proxyMode: "node",
+            preProxyMode: "local-clash",
+          },
+        }));
+        expect(createdLocal.ok).toBe(true);
+        const localProfileId = (createdLocal as { ok: true; result: { id: string } }).result.id;
+        const storedLocal = store.getProfile(localProfileId)!;
+        expect(storedLocal.proxy?.preProxy?.host).toBe("127.0.0.1");
+        expect(storedLocal.proxy?.preProxy?.port).toBe(String(localClash.port));
+
+        relay = await startMihomoRelay(storedLocal.proxy!, {
+          allowLoopbackTargets: true,
+          startupTimeoutMs: 10_000,
+        });
+        const responseBody = await new Promise<string>((resolve, reject) => {
+          const sock = net.connect({ host: "127.0.0.1", port: relay!.port }, () => {
+            sock.write(`CONNECT 127.0.0.1:${origin.port} HTTP/1.1\r\nHost: 127.0.0.1:${origin.port}\r\n\r\n`);
+          });
+          let headBuf = Buffer.alloc(0);
+          let established = false;
+          const chunks: Buffer[] = [];
+          sock.on("data", (d: Buffer) => {
+            if (!established) {
+              headBuf = Buffer.concat([headBuf, d]);
+              const end = headBuf.indexOf("\r\n\r\n");
+              if (end < 0) return;
+              const statusLine = headBuf.subarray(0, end).toString("latin1").split("\r\n")[0] ?? "";
+              if (!statusLine.includes(" 200 ")) {
+                sock.destroy();
+                reject(new Error(`CONNECT failed: ${statusLine}`));
+                return;
+              }
+              established = true;
+              const rest = headBuf.subarray(end + 4);
+              if (rest.length) chunks.push(rest);
+              sock.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${origin.port}\r\nConnection: close\r\n\r\n`);
+              return;
+            }
+            chunks.push(d);
+          });
+          sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+          sock.on("error", reject);
+        });
+        expect(responseBody).toContain('"chained":"local-clash"');
+        const hop1 = seen.indexOf(`local-clash->127.0.0.1:${landing.port}`);
+        const hop2 = seen.indexOf(`landing->127.0.0.1:${origin.port}`);
+        expect(hop1).toBeGreaterThanOrEqual(0);
+        expect(hop2).toBeGreaterThan(hop1);
+
+        // 2) MCP profiles.create with first-class preProxyMode:"node" + preProxyUri passes real mihomo -t & stays redacted
+        const createdNode = await session.enqueue(JSON.stringify({
+          protocol: AGENT_CONTROL_PROTOCOL,
+          id: 2,
+          method: "profiles.create",
+          params: {
+            input: { name: "MCP-Node-PreProxy" },
+            proxyMode: "node",
+            proxyUri: SAMPLES.vlessReality,
+            preProxyMode: "node",
+            preProxyUri: "http://pre-u:pre-secret@transit.example.com:8080",
+          },
+        }));
+        expect(createdNode.ok).toBe(true);
+        const nodeProfileId = (createdNode as { ok: true; result: { id: string } }).result.id;
+        const listed = await session.enqueue(JSON.stringify({
+          protocol: AGENT_CONTROL_PROTOCOL,
+          id: 3,
+          method: "profiles.list",
+          params: {},
+        }));
+        const listedJson = JSON.stringify(listed);
+        expect(listedJson).not.toContain("11111111-1111-4111-8111-111111111111");
+        expect(listedJson).not.toContain("pre-secret");
+        expect(listedJson).toContain('"preProxyMode":"node"');
+
+        const storedNode = store.getProfile(nodeProfileId)!;
+        const cfg = buildMihomoConfig(storedNode.proxy!, 19001);
+        expect(cfg.proxies[0]?.name).toBe("chain-0");
+        expect(cfg.proxies[0]?.server).toBe("transit.example.com");
+        expect(cfg.proxies[1]?.name).toBe("proxy");
+        expect(cfg.proxies[1]?.["dialer-proxy"]).toBe("chain-0");
+        const cfgPath = join(stateRoot, "mcp-node-chain.json");
+        writeFileSync(cfgPath, JSON.stringify(cfg));
+        const check = Bun.spawnSync([detectedBinary!, "-t", "-f", cfgPath, "-d", stateRoot], {
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(check.exitCode).toBe(0);
+      } finally {
+        relay?.close();
+        setLocalNetworkStateRoot(null);
+        store.close();
+        origin.stop(true);
+        localClash.close();
+        landing.close();
+        rmSync(stateRoot, { recursive: true, force: true });
+      }
+    },
+    20_000,
   );
 });

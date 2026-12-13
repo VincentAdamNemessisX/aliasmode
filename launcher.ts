@@ -29,8 +29,9 @@ import {
   statSync,
   statfsSync,
 } from "node:fs";
-import { lstat, readdir, rm } from "node:fs/promises";
+import { lstat, readdir, readFile, rm } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
+import { createConnection } from "node:net";
 import { dlopen, ptr } from "bun:ffi";
 import type { CookieRecord, LaunchInfo, LaunchPersona, Profile, ProxySpec } from "./types.ts";
 import { cookiesForEngine } from "./parse.ts";
@@ -45,9 +46,9 @@ import {
   platformFromUA, proxyServerFlag,
 } from "./fingerprint.ts";
 export { isMobileUserAgent } from "./fingerprint.ts";
-import { isMihomoProxy, labelContainsProxySecret, proxyIdentityKey } from "./proxy.ts";
+import { isMihomoProxy, labelContainsProxySecret, proxyHostPort, proxyIdentityKey } from "./proxy.ts";
 import { flattenProxyChain } from "./mihomo-config.ts";
-import { isMihomoProxyType } from "./mihomo-uri.ts";
+import { isLoopbackServerHost, isMihomoProxyType } from "./mihomo-uri.ts";
 import { resolveRuntimeProxy, shouldRouteNodesViaMihomo } from "./local-network.ts";
 import { startProxyRelayForSpec, type ProxyRelay } from "./proxy-relay.ts";
 import type { SearchProviderBootstrapOptions, SearchProviderSetupResult } from "./search-provider.ts";
@@ -71,11 +72,13 @@ import {
 } from "./firefox-fonts.ts";
 import { renameWhenUnlocked, windowsSystemTool } from "./browser-install.ts";
 import {
-  ALIASMODE_CHROMIUM_EXECUTABLE_SHA256,
+  ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
   ALIASMODE_CHROMIUM_HOST_SCALE,
   ALIASMODE_CHROMIUM_WEBRTC_IP,
   ALIASMODE_CHROMIUM_KEEP_ALIVE,
   ALIASMODE_CHROMIUM_WINDOW_LABEL,
+  aliasmodeChromiumArchive,
+  approvedAliasmodeChromiumSha256,
   chromiumComponentsDir,
   chromiumDeviceScale,
   cloakBrowserExecutableSha256,
@@ -83,6 +86,8 @@ import {
   ensureCloakBrowser,
   hostDisplayAvail,
   hostDisplayScale,
+  isLegacyMacosAliasmodeChromiumPath,
+  machoCodeSliceSha256FromBuffer,
   pruneBrowserRuntimes,
   shareChromiumComponents,
   supportsChromium155Host,
@@ -253,6 +258,66 @@ function binaryKind(profile: Profile): BinaryKind {
   return profile.engine === "firefox" ? "firefox" : profile.chromiumRuntime ?? "chromium";
 }
 
+/**
+ * One bounded TCP connect, used only to refuse a launch whose proxy endpoint is
+ * closed. A saved proxy can point at a node that has since stopped (the reported
+ * `127.0.0.1:28888` case): without this check the browser still starts, and every
+ * request in it fails with "connection refused" while the UI shows a healthy
+ * profile. A closed listener is unambiguous; a slow handshake is not, so the
+ * probe never waits longer than its budget and never retries.
+ */
+export type ProxyProbeOutcome = "open" | "refused" | "timeout" | "unresolved";
+
+async function probeProxyTcp(host: string, port: number, timeoutMs: number): Promise<ProxyProbeOutcome> {
+  return await new Promise<ProxyProbeOutcome>((resolveOk) => {
+    let settled = false;
+    let socket: ReturnType<typeof createConnection> | null = null;
+    const timer = setTimeout(() => finish("timeout"), timeoutMs);
+    // A best-effort probe must never keep the process alive (tests, CLI exit):
+    // the pending connect and its timer are both unref'd, and destroyed on settle.
+    (timer as unknown as { unref?: () => void }).unref?.();
+    const finish = (outcome: ProxyProbeOutcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket?.destroy(); } catch { /* already gone */ }
+      resolveOk(outcome);
+    };
+    try {
+      socket = createConnection({ host, port });
+    } catch {
+      finish("refused");
+      return;
+    }
+    (socket as unknown as { unref?: () => void }).unref?.();
+    socket.once("connect", () => finish("open"));
+    socket.once("timeout", () => finish("timeout"));
+    socket.once("error", (error: NodeJS.ErrnoException) => {
+      // Only a definite refusal is proof of a closed endpoint. A timeout or a
+      // resolver hiccup on a busy residential node must never reject a launch:
+      // the browser may still reach it on a warm path.
+      finish(error.code === "ECONNREFUSED" || error.code === "ENETUNREACH" || error.code === "EHOSTUNREACH"
+        ? "refused"
+        : "unresolved");
+    });
+    socket.setTimeout(timeoutMs);
+  });
+}
+
+/** The TCP hops a launch would actually dial, minus endpoints resolved elsewhere. */
+export function proxyProbeHops(proxy: ProxySpec | null | undefined): ProxySpec[] {
+  const hops: ProxySpec[] = [];
+  for (let hop = proxy; hop; hop = hop.preProxy) {
+    // A plain hop in a chain is still dialed by the browser; only the kernel
+    // protocols and local-clash resolution are somebody else's endpoint.
+    if (hop.mode === "local-clash" || isMihomoProxyType(hop.type) || !!hop.mihomo) continue;
+    const port = Number(hop.port);
+    if (!hop.host.trim() || !Number.isInteger(port) || port <= 0 || port > 65535) continue;
+    hops.push(hop);
+  }
+  return hops;
+}
+
 export type BrowserLaunchFailure =
   | "preflight"
   | "mode_conflict"
@@ -266,6 +331,7 @@ const PREFLIGHT_GUIDANCE = {
   chromium_setup: "Chrome runtime approval is missing or invalid. Run bun cli.ts setup, then restart AliasMode.",
   firefox_setup: "Firefox runtime approval is missing or invalid. Run bun cli.ts setup, then restart AliasMode.",
   proxy_invalid: "Saved proxy settings are invalid. Edit or clear this profile's proxy.",
+  proxy_unreachable: "This profile's proxy is not accepting connections. Start the proxy app or choose a working node, then open the profile again.",
   proxy_https_auth: "Authenticated HTTPS proxies are unsupported. Use HTTP or SOCKS5.",
   persona_mobile: "This profile has a mobile user agent. Use a desktop browser profile.",
   persona_unsupported: "This profile's user agent has no recognized desktop platform. Check its saved browser identity.",
@@ -643,6 +709,8 @@ export interface LauncherOptions {
   chromiumRuntimeRoot?: string;
   /** Injectable Chromium 155 installer for tests. Returns chrome.exe. */
   ensureAliasmodeChromium?: (root: string) => Promise<string>;
+  /** Optional Mach-O code-slice SHA-256 pin override for deterministic tests (defaults to ALIASMODE_CHROMIUM_CODE_SLICE_SHA256). */
+  expectedAliasmodeCodeSliceSha256?: string;
   /** Installs the pinned CloakBrowser build, which the desktop apps download on first use. */
   ensureDownloadedCloakBrowser?: (root: string) => Promise<string>;
   /** True when Linux blocks the user namespace of Chrome's sandbox (see linuxChromiumSandboxBlocked). */
@@ -664,6 +732,10 @@ export interface LauncherOptions {
   portRange?: { start: number; end: number };
   /** Injectable port-bind probe for tests. Defaults to the real bind probe. */
   portProbe?: (port: number) => boolean;
+  /** Injectable proxy TCP probe for tests. Defaults to a bounded loopback connect. */
+  proxyProbe?: (host: string, port: number, timeoutMs: number) => Promise<ProxyProbeOutcome>;
+  /** Proof lifetime for roster status. Defaults to 8s; tests shorten it. */
+  launchProofTtlMs?: number;
   /** Ephemeral chrome flags forwarded onto every launch (e.g. ownership marker). */
   baseArgs?: string[];
   /**
@@ -1022,6 +1094,7 @@ export class Launcher {
   private expectedFirefoxBinarySha256: string;
   private chromiumRuntimeRoot: string;
   private ensureAliasmodeChromiumFn: (root: string) => Promise<string>;
+  private expectedAliasmodeCodeSliceSha256: string;
   private ensureDownloadedCloakBrowserFn: (root: string) => Promise<string>;
   /** Runtimes whose background download started in this run. */
   private runtimePrefetches = new Set<string>();
@@ -1043,6 +1116,7 @@ export class Launcher {
   private headless: boolean;
   private portRange: { start: number; end: number };
   private portProbeFn?: (port: number) => boolean;
+  private proxyProbeFn: (host: string, port: number, timeoutMs: number) => Promise<ProxyProbeOutcome>;
   private baseArgs: string[];
   private windowWidthScale: number;
   private windowHeightScale: number;
@@ -1100,6 +1174,15 @@ export class Launcher {
   /** Launch generation (port:startedAt) whose identity this process proved; see certifiedActive. */
   private provenGenerations = new Map<string, { generation: string; staleLogged: boolean }>();
   private certificationsInFlight = new Map<string, Promise<boolean>>();
+  /**
+   * Freshness-stamped proof for list APIs. A `launches` row proves only that this
+   * manager once started something; it survives a crash, a quarantine, or a
+   * dead owner. Only a reconcile/certify pass inside the TTL may report
+   * `running`; anything else is `uncertain` and must not offer a Close button.
+   */
+  private launchProof = new Map<string, { state: "running" | "uncertain"; generation: string; at: number }>();
+  private static readonly LAUNCH_PROOF_TTL_MS = 8_000;
+  private launchProofTtlMs: number;
   /** Ports currently handed out, so the allocator never reuses a live one. */
   private liveReserved = new Set<number>();
   /**
@@ -1146,6 +1229,7 @@ export class Launcher {
     this.dataRoot = opts.dataRoot ?? DEFAULT_DATA_ROOT;
     this.chromiumRuntimeRoot = opts.chromiumRuntimeRoot ?? join(dirname(resolve(this.dataRoot)), "runtimes");
     this.ensureAliasmodeChromiumFn = opts.ensureAliasmodeChromium ?? ((root) => ensureAliasmodeChromium(root));
+    this.expectedAliasmodeCodeSliceSha256 = (opts.expectedAliasmodeCodeSliceSha256 ?? ALIASMODE_CHROMIUM_CODE_SLICE_SHA256).trim().toLowerCase();
     this.ensureDownloadedCloakBrowserFn = opts.ensureDownloadedCloakBrowser
       ?? ((root) => ensureCloakBrowser(root, this.hostPlatform, this.hostArch));
     this.chromiumSandboxBlockedFn = opts.chromiumSandboxBlocked ?? (() => false);
@@ -1155,6 +1239,8 @@ export class Launcher {
     this.headless = opts.headless ?? false;
     this.portRange = opts.portRange ?? { start: 9333, end: 9999 };
     this.portProbeFn = opts.portProbe;
+    this.proxyProbeFn = opts.proxyProbe ?? probeProxyTcp;
+    this.launchProofTtlMs = opts.launchProofTtlMs ?? Launcher.LAUNCH_PROOF_TTL_MS;
     this.baseArgs = opts.baseArgs ?? [];
     // Clamp to a sane range so a stray config can't produce a 0-size or oversized window.
     this.windowWidthScale = Math.min(1.0, Math.max(0.2, opts.windowWidthScale ?? DEFAULT_WINDOW_WIDTH_SCALE));
@@ -1343,8 +1429,20 @@ export class Launcher {
   }
 
   /** Validate the deployment pin without reading the configured binary. */
-  private approvedBinarySha256(engine: BinaryKind = "chromium"): string {
-    if (engine === "aliasmode") return ALIASMODE_CHROMIUM_EXECUTABLE_SHA256;
+  private approvedBinarySha256(engine: BinaryKind = "chromium", existingLaunch?: LaunchInfo | null): string {
+    if (engine === "aliasmode") {
+      // A live macOS survivor started from the legacy unbranded directory stays approved
+      // until it closes, even after the new `-branded` directory is installed beside it.
+      if (
+        this.hostPlatform === "darwin"
+        && existingLaunch?.binaryPath
+        && existingLaunch.binarySha256 === aliasmodeChromiumArchive("darwin").executableSha256
+        && isLegacyMacosAliasmodeChromiumPath(this.chromiumRuntimeRoot, existingLaunch.binaryPath)
+      ) {
+        return existingLaunch.binarySha256;
+      }
+      return approvedAliasmodeChromiumSha256(this.chromiumRuntimeRoot, this.hostPlatform);
+    }
     if (engine === "chromium" && this.downloadsCloakBrowser()) {
       return cloakBrowserExecutableSha256(this.hostPlatform, this.hostArch)!;
     }
@@ -1360,7 +1458,6 @@ export class Launcher {
 
   /** Hash and canonicalize the exact executable before every fresh generation. */
   private async verifyConfiguredBinary(forceHash = false, engine: BinaryKind = "chromium"): Promise<{ path: string; sha256: string }> {
-    const expected = this.approvedBinarySha256(engine);
     let binaryPath = engine === "firefox" ? this.firefoxBinaryPath : this.binaryPath;
     if (engine === "aliasmode") {
       try {
@@ -1377,6 +1474,7 @@ export class Launcher {
         throw new BrowserLaunchError("preflight", "cloakbrowser_download");
       }
     }
+    const expected = this.approvedBinarySha256(engine);
     if (this.unsafeDisableIdentityGates) return { path: binaryPath, sha256: expected };
     if (!binaryPath) throw new Error(`${engine} binary path is not configured`);
 
@@ -1394,9 +1492,20 @@ export class Launcher {
     if (!forceHash && this.verifiedBinaryCache?.key === key) return this.verifiedBinaryCache;
     if (!forceHash && this.binaryVerificationInFlight?.key === key) return this.binaryVerificationInFlight.promise;
 
+    const verifyMacosBrandedSlice = engine === "aliasmode"
+      && this.hostPlatform === "darwin"
+      && expected !== aliasmodeChromiumArchive("darwin").executableSha256;
     let promise!: Promise<{ key: string; path: string; sha256: string }>;
-    promise = sha256File(path)
-      .then((actual) => {
+    // Read the binary once when verifying both full-file SHA-256 and Mach-O code slice
+    // so there is zero TOCTOU window between the two digests.
+    const measureBinary = verifyMacosBrandedSlice
+      ? readFile(path).then((bytes) => ({
+          actual: createHash("sha256").update(bytes).digest("hex"),
+          bytes: bytes as Buffer | null,
+        }))
+      : sha256File(path).then((actual) => ({ actual, bytes: null as Buffer | null }));
+    promise = measureBinary
+      .then(({ actual, bytes }) => {
         // Detect an updater replacing the executable while it is being read.
         // The forced pre-spawn pass below also closes the longer preflight
         // window between the initial approval check and process creation.
@@ -1416,9 +1525,25 @@ export class Launcher {
           throw new Error("approved CloakBrowser binary changed while it was being verified; refusing to launch");
         }
         if (actual !== expected) {
+          this.log(`binary_verification failed engine=${engine} reason=hash_mismatch`);
           throw new Error(
             `CloakBrowser kernel hash mismatch for ${path}: expected ${expected}, measured ${actual}; refusing to launch`,
           );
+        }
+        if (verifyMacosBrandedSlice) {
+          let codeSlice: string;
+          try {
+            codeSlice = machoCodeSliceSha256FromBuffer(bytes!, basename(path));
+          } catch (error) {
+            this.log(`binary_verification failed engine=${engine} reason=macho_parse_error`);
+            throw error;
+          }
+          if (codeSlice !== this.expectedAliasmodeCodeSliceSha256) {
+            this.log(`binary_verification failed engine=${engine} reason=macho_code_slice_mismatch`);
+            throw new Error(
+              `AliasMode Chromium Mach-O code slice mismatch for ${path}: expected ${this.expectedAliasmodeCodeSliceSha256}, measured ${codeSlice}; refusing to launch`,
+            );
+          }
         }
         const verified = { key, path, sha256: actual };
         this.verifiedBinaryCache = verified;
@@ -1881,6 +2006,10 @@ export class Launcher {
     if (generation && this.provenGenerations.get(profileId)?.generation !== generation) {
       this.provenGenerations.set(profileId, { generation, staleLogged: false });
     }
+    // A certified identity is the strongest liveness proof this manager has;
+    // every success path (fresh start, adopted survivor, verified external)
+    // stamps the roster proof here so list endpoints stop inferring from rows.
+    if (generation) this.recordLaunchProof(profileId, "running");
   }
 
   private isIdentityCertified(profileId: string): boolean {
@@ -2044,6 +2173,13 @@ export class Launcher {
         return await this.doStart(profileId, launchArgs, opts);
       })
       .catch((error) => {
+        // One machine-readable line per refusal, emitted before any branch can
+        // return, so provider failures (proxy_unreachable, stored_identity, …)
+        // are countable too — not just the server-error path.
+        const stage = error instanceof BrowserLaunchError
+          ? `launch:${error.failure}${error.preflightReason ? `:${error.preflightReason}` : ""}`
+          : "preflight";
+        this.log(`launch_failed profile=${createHash("sha256").update(profileId).digest("hex").slice(0, 8)} stage=${stage} detail=${error instanceof Error ? error.message : String(error)}`);
         if (error instanceof BrowserLaunchError || error instanceof SessionRestoreError) {
           if (error instanceof BrowserLaunchError && error.guidance) this.log(`start ${profileId} rejected: ${error.guidance}`);
           throw error;
@@ -2087,6 +2223,30 @@ export class Launcher {
     if (profile.proxyError) {
       throw new BrowserLaunchError("preflight", "proxy_invalid");
     }
+    // Refuse a profile whose saved proxy endpoint is DEFINITELY closed instead of
+    // opening a browser that can only render "connection refused". Only a
+    // refusal (ECONNREFUSED/ENETUNREACH/EHOSTUNREACH) is proof. A timeout or a
+    // resolver hiccup on a cold or busy node is inconclusive: warn and proceed,
+    // because rejecting a working residential proxy is worse than a slow page.
+    // Hops probe in parallel so a chain never costs 4s per hop.
+    // Only loopback endpoints are dialled. A remote node's TCP reachability is
+    // not proof of anything (cold DNS, regional firewalls, carrier-grade NAT),
+    // so a strict probe there rejects working proxies; the reported defect —
+    // a local node port that has stopped listening — is exactly loopback.
+    const probeHops = proxyProbeHops(profile.proxy).filter((hop) => isLoopbackServerHost(hop.host));
+    const probeOutcomes = await Promise.all(probeHops.map(async (hop) => ({
+      hop,
+      outcome: await this.proxyProbeFn(hop.host, Number(hop.port), 4_000).catch((): ProxyProbeOutcome => "unresolved"),
+    })));
+    for (const { hop, outcome } of probeOutcomes) {
+      if (outcome === "refused") {
+        this.log(`${profileId}: proxy endpoint is not accepting connections (${proxyHostPort(hop)})`);
+        throw new BrowserLaunchError("preflight", "proxy_unreachable");
+      }
+      if (outcome !== "open") {
+        this.log(`${profileId}: proxy probe inconclusive for ${proxyHostPort(hop)} (${outcome}); opening anyway`);
+      }
+    }
     // Pages measure the screen divided by the scale they draw at. With this computer's scale on every
     // open, one profile would show a different screen on each computer.
     if (profile.displayScale === undefined && this.hostPlatform === "win32" && profile.chromiumRuntime && ALIASMODE_CHROMIUM_HOST_SCALE) {
@@ -2097,10 +2257,11 @@ export class Launcher {
     let approvedBinarySha256: string;
     try {
       // A running browser is checked with the identity it was launched with; saved edits wait for its next start.
-      const checked = launchedProfile(profile, this.store.getLaunch(profileId));
+      const existingLaunch = this.store.getLaunch(profileId);
+      const checked = launchedProfile(profile, existingLaunch);
       this.assertHostCompatibility(checked);
       if (profile.engine === "firefox" && chromeArgs.length) throw new BrowserLaunchError("preflight", "firefox_arguments");
-      approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
+      approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile), existingLaunch);
     } catch (error) {
       return await this.rejectUnsafeExistingLaunch(profileId, "host/persona verification", error);
     }
@@ -3009,13 +3170,13 @@ export class Launcher {
     }
   }
 
-  private async firefoxStatus(launch: LaunchInfo): Promise<{
+  private async firefoxStatus(launch: LaunchInfo, timeoutMs = 800): Promise<{
     generation: string; directory: string; executablePath: string;
     browserPid: number; pid: number; profileId: string;
     hasPages: boolean; pageTargets: Array<{ id: string; url: string }>;
   }> {
     if (!launch.firefoxOwner) throw new Error("Firefox owner is missing");
-    const status = await this.firefoxRuntime.call<any>(launch.firefoxOwner, "status", {}, { timeoutMs: 800 });
+    const status = await this.firefoxRuntime.call<any>(launch.firefoxOwner, "status", {}, { timeoutMs });
     if (status.generation !== launch.firefoxOwner.generation || status.profileId !== launch.profileId
       || status.directory !== launch.userDataDir || status.executablePath !== launch.binaryPath
       || !Number.isInteger(status.browserPid) || status.browserPid <= 0
@@ -3059,8 +3220,9 @@ export class Launcher {
     launch: LaunchInfo,
     proc = this.procs.get(profileId),
     scanEvenWhenCdpAlive = false,
+    probeTimeoutMs?: number,
   ): Promise<LaunchLiveness> {
-    const cdpWs = await this.probeLaunchCdp(launch);
+    const cdpWs = await this.probeLaunchCdp(launch, probeTimeoutMs);
     const cdpAlive = cdpWs !== null;
     if (launch.engine === "firefox") {
       const processes = await this.firefoxProcesses(launch);
@@ -3412,6 +3574,7 @@ export class Launcher {
     this.procs.delete(profileId);
     this.verifiedExternal.delete(profileId);
     this.clearIdentityCertification(profileId);
+    this.launchProof.delete(profileId);
     // Every successful call site has positively established that this exact
     // launch generation is dead. Cleaning here covers explicit stops, direct
     // window closes discovered by reconciliation, and failed-start rollback.
@@ -3755,8 +3918,12 @@ export class Launcher {
     }
     if (launch && !this.launchGenerationMatches(profileId, launch)) return false;
     const proc = this.procs.get(profileId);
+    // An unprovable launch gets a short probe + graceful window: an owner that
+    // stopped answering must not hold Close for the full timeout before exact
+    // force-kill runs.
+    const isUncertain = this.launchSnapshot(profileId).state === "uncertain";
     const initial = launch
-      ? await this.inspectLaunchLiveness(profileId, launch, proc, true)
+      ? await this.inspectLaunchLiveness(profileId, launch, proc, true, isUncertain ? 300 : undefined)
       : null;
     let teardownConfirmed = !launch && !proc;
     const requiresLinuxProof = this.hostPlatform === "linux" && !!this.readProcessSnapshotFn;
@@ -3783,12 +3950,17 @@ export class Launcher {
         initial.process === "alive" || (launch?.engine === "firefox" && !!launch.firefoxOwner)
       );
       const hasLinuxTreeProof = !requiresLinuxProof || !!linuxProof;
+      const gracefulMs = isUncertain
+        ? Math.min(this.gracefulStopMs, 2_000)
+        : this.gracefulStopMs;
+      let attemptedGraceful = false;
       if (wasAlive && hasLinuxTreeProof && launch?.ws) {
+        attemptedGraceful = true;
         if (!this.launchGenerationMatches(profileId, launch)) return false;
         try {
           const closed = launch.engine === "firefox" && launch.firefoxOwner
-            ? await this.firefoxRuntime.close(launch.firefoxOwner, { timeoutMs: this.gracefulStopMs }).then(() => true)
-            : await this.browserCloseFn(launch.ws, this.gracefulStopMs);
+            ? await this.firefoxRuntime.close(launch.firefoxOwner, { timeoutMs: gracefulMs }).then(() => true)
+            : await this.browserCloseFn(launch.ws, gracefulMs);
           if (closed) {
             if (await this.confirmLaunchStopped(profileId, launch, linuxProof ?? undefined, true)) {
               if (this.forgetLaunch(profileId, launch)) return true;
@@ -3801,6 +3973,24 @@ export class Launcher {
           }
         } catch (err) {
           this.log(`stop ${profileId}: graceful close failed (${err}); forcing`);
+          // A Firefox owner that timed out may have already exited. Its RPC can
+          // never answer again, so the row would read "open" forever. The owner
+          // is NOT the browser, though: only when BOTH the owner and the browser
+          // are provably gone may ownership (and the relay) be cleared here.
+          // A live browser falls through to the exact force-kill below.
+          if (launch.engine === "firefox" && launch.firefoxOwner) {
+            let ownerAlive = true;
+            let browserAlive = true;
+            try { ownerAlive = this.isPidAliveFn(launch.firefoxOwner.pid); } catch { ownerAlive = true; }
+            try { browserAlive = launch.pid > 0 ? this.isPidAliveFn(launch.pid) : false; } catch { browserAlive = true; }
+            if (!ownerAlive && !browserAlive && this.forgetLaunch(profileId, launch)) {
+              this.log(`stop ${profileId}: Firefox owner and browser both exited during close; ownership and relay cleared`);
+              return true;
+            }
+            if (!ownerAlive && browserAlive) {
+              this.log(`stop ${profileId}: Firefox owner is gone but browser pid ${launch.pid} is still alive; forcing exact owners`);
+            }
+          }
         }
       }
 
@@ -3808,7 +3998,12 @@ export class Launcher {
         // Force an exact ownership scan here even when CDP answers. Persisted
         // signal-0 alone is unsafe: that PID may belong to an unrelated process
         // after OS recycling. This applies to retained in-memory handles too.
-        const forceState = await this.inspectLaunchLiveness(profileId, launch, proc, true);
+        // When graceful close was skipped, `initial` already performed the exact
+        // scan with scanEvenWhenCdpAlive=true; reuse it to avoid a duplicate
+        // unresponsive probe timeout.
+        const forceState = attemptedGraceful || !initial
+          ? await this.inspectLaunchLiveness(profileId, launch, proc, true, isUncertain ? 300 : undefined)
+          : initial;
         if (forceState.process === "alive") {
           if (requiresLinuxProof) {
             linuxProof ||= await this.prepareLinuxTermination(profileId, launch);
@@ -4039,27 +4234,28 @@ export class Launcher {
     let profile = this.store.getProfile(profileId);
     if (!profile) throw new Error(`cannot verify survivor ${profileId}: profile is missing`);
     const snapshot = JSON.stringify(profile);
-    this.assertHostCompatibility(launchedProfile(profile, this.store.getLaunch(profileId)));
-    const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
+    const launch = this.store.getLaunch(profileId);
+    this.assertHostCompatibility(launchedProfile(profile, launch));
     if (!(await this.active(profileId))) throw new Error(`cannot verify survivor ${profileId}: browser identity/CDP is unavailable`);
 
-    const launch = this.store.getLaunch(profileId);
-    if (!launch) throw new Error(`cannot verify survivor ${profileId}: launch record is missing`);
+    const liveLaunch = this.store.getLaunch(profileId);
+    if (!liveLaunch) throw new Error(`cannot verify survivor ${profileId}: launch record is missing`);
+    const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile), liveLaunch);
     if (
-      launch.engine !== "firefox"
-      && launch.headless !== true
+      liveLaunch.engine !== "firefox"
+      && liveLaunch.headless !== true
       && !this.procs.has(profileId)
-      && launch.searchBootstrapRevision !== SEARCH_PROVIDER_BOOTSTRAP_REVISION
+      && liveLaunch.searchBootstrapRevision !== SEARCH_PROVIDER_BOOTSTRAP_REVISION
     ) {
       throw new Error(`cannot verify survivor ${profileId}: safe search setup was not attempted`);
     }
-    this.assertStoredLaunchPersona(profile, launch, approvedBinarySha256);
-    const generation = `${launch.debugPort}:${launch.startedAt}`;
+    this.assertStoredLaunchPersona(profile, liveLaunch, approvedBinarySha256);
+    const generation = `${liveLaunch.debugPort}:${liveLaunch.startedAt}`;
     profile = this.requireUnchangedProfile(profileId, snapshot, "survivor CDP verification");
     // A launch recorded before its identity was stored: the check above proved it runs with the
     // stored profile, so later edits apply at its next start instead of failing this check.
-    if (!launch.persona) this.store.setLaunchPersona(profileId, launch.startedAt, launchPersona(profile));
-    if (!launchedProfile(profile, launch).proxy) {
+    if (!liveLaunch.persona) this.store.setLaunchPersona(profileId, liveLaunch.startedAt, launchPersona(profile));
+    if (!launchedProfile(profile, liveLaunch).proxy) {
       this.markIdentityCertified(profileId);
       void this.watchSurvivorWindow(profileId);
       return;
@@ -4088,7 +4284,7 @@ export class Launcher {
       if (!profile) throw new Error(`cannot verify survivor ${profileId}: profile is missing`);
       const launch = this.store.getLaunch(profileId);
       this.assertHostCompatibility(launchedProfile(profile, launch));
-      const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile));
+      const approvedBinarySha256 = this.approvedBinarySha256(binaryKind(profile), launch);
       if (!launch || `${launch.debugPort}:${launch.startedAt}` !== generation) return null;
       this.assertStoredLaunchPersona(profile, launch, approvedBinarySha256);
       // Hot-changed credentials on a redacted survivor cannot reattach its relay (P2-7 / R9 P2-4 fix).
@@ -4119,14 +4315,54 @@ export class Launcher {
    * primitive; a survivor is not exposed until this manager has certified its
    * full identity once for the unchanged profile/launch generation.
    */
+  private recordLaunchProof(profileId: string, state: "running" | "uncertain"): void {
+    const launch = this.store.getLaunch(profileId);
+    if (!launch) {
+      this.launchProof.delete(profileId);
+      return;
+    }
+    this.launchProof.set(profileId, {
+      state,
+      generation: `${launch.debugPort}:${launch.startedAt}`,
+      at: Date.now(),
+    });
+  }
+
+  /**
+   * Synchronous status for roster endpoints (UI cards, MCP profiles_list).
+   *
+   * `running` is only ever returned on proof this launcher gathered inside the
+   * TTL for the generation still in the table. A stored launch row alone — the
+   * leftover of a crash, a quarantine, or a dead Firefox owner — is reported as
+   * `uncertain`, which the UI renders without a Close action and the MCP layer
+   * returns as `state: "uncertain"`.
+   */
+  launchSnapshot(profileId: string): { running: boolean; state: "running" | "uncertain" | "closed" } {
+    const launch = this.store.getLaunch(profileId);
+    if (!launch) return { running: false, state: "closed" };
+    const proof = this.launchProof.get(profileId);
+    if (!proof
+      || proof.generation !== `${launch.debugPort}:${launch.startedAt}`
+      || Date.now() - proof.at > this.launchProofTtlMs) {
+      return { running: false, state: "uncertain" };
+    }
+    return proof.state === "running"
+      ? { running: true, state: "running" }
+      : { running: false, state: "uncertain" };
+  }
+
   async certifiedActive(profileId: string): Promise<boolean> {
     const starting = this.startsInFlight.get(profileId);
     if (starting) await starting.catch(() => {});
     if (!(await this.active(profileId).catch(() => false))) {
       this.clearIdentityCertification(profileId, true);
+      this.launchProof.delete(profileId);
       return false;
     }
-    if (this.isIdentityCertified(profileId)) return true;
+    if (this.isIdentityCertified(profileId)) {
+      this.recordLaunchProof(profileId, "running");
+      return true;
+    }
     const existing = this.certificationsInFlight.get(profileId);
     if (existing) return existing;
     const target = this.store.getLaunch(profileId);
@@ -4135,9 +4371,13 @@ export class Launcher {
     promise = (async () => {
       try {
         await this.verifyRunningIdentity(profileId);
-        return this.isIdentityCertified(profileId) && await this.active(profileId).catch(() => false);
+        const certified = this.isIdentityCertified(profileId) && await this.active(profileId).catch(() => false);
+        this.recordLaunchProof(profileId, certified ? "running" : "uncertain");
+        return certified;
       } catch (error) {
         this.clearIdentityCertification(profileId, true);
+        // A refusal is not proof of death: report it as uncertain, never closed.
+        this.recordLaunchProof(profileId, "uncertain");
         const current = this.store.getLaunch(profileId);
         if (!current || `${current.debugPort}:${current.startedAt}` !== targetGeneration) return false;
         const detail = error instanceof Error ? error.message : String(error);
@@ -4150,6 +4390,7 @@ export class Launcher {
             proven.staleLogged = true;
             this.log(`${profileId}: profile changed while open (${mismatch}); the browser keeps running and the change applies at the next open`);
           }
+          this.recordLaunchProof(profileId, "running");
           return true;
         }
         if (mismatch) {
@@ -4276,9 +4517,9 @@ export class Launcher {
     }
   }
 
-  private async probeLaunchCdp(launch: LaunchInfo): Promise<string | null> {
+  private async probeLaunchCdp(launch: LaunchInfo, timeoutMs?: number): Promise<string | null> {
     if (launch.engine === "firefox") {
-      try { await this.firefoxStatus(launch); return launch.ws; } catch { return null; }
+      try { await this.firefoxStatus(launch, timeoutMs); return launch.ws; } catch { return null; }
     }
     try {
       const res = await this.fetchFn(`http://127.0.0.1:${launch.debugPort}/json/version`);
@@ -4742,6 +4983,7 @@ export class Launcher {
         }
         const operationallyVerified = liveness.cdpAlive
           && (!!trackedProc || liveness.process === "alive");
+        this.recordLaunchProof(launch.profileId, operationallyVerified ? "running" : "uncertain");
         if (!operationallyVerified) {
           const reason = liveness.process === "recovering"
             ? "PID recovery grace"
@@ -5312,7 +5554,11 @@ function readDarwinFirefoxKernelRecord(pid: number): DarwinFirefoxKernelRecord |
 }
 
 function isDarwinFirefoxCandidate(commandLine: string): boolean {
-  return commandLine.includes("-profile") || commandLine.includes("--aliasmode-firefox-owner=");
+  // Match only a standalone `-profile` flag (not `--profile`, `--force-color-profile=srgb`,
+  // or `--start-stack-profiler` in unrelated macOS apps whose proc_pidpath may fail and
+  // falsely poison the snapshot as incomplete).
+  return /(?:^|\s)-profile(?:\s|$)/.test(commandLine)
+    || commandLine.includes("--aliasmode-firefox-owner=");
 }
 
 /** Keep ps as a PID candidate list only; executable and argv come from kernel APIs. */

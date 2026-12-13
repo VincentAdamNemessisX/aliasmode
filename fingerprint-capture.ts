@@ -62,7 +62,14 @@ export async function recordCapture(args: RecordCaptureArgs): Promise<boolean> {
   const expected = profile.fpExpected;
   const comparable = expected && VERDICT_FIELDS.some((field) => expected[field] !== undefined && expected[field] !== "");
   const verdict = comparable ? compareAttestation(expected, observed) : null;
-  if (observed.errors) log(`${profile.id}: fingerprint fields unavailable (${Object.keys(sample.errors!).join(", ")})`);
+  if (observed.errors) {
+    // The field names alone hid a single shared root cause for months: every
+    // failure was the same insecure-context digest error. Log the messages too.
+    const detail = Object.entries(sample.errors!)
+      .map(([field, message]) => `${field}: ${message}`)
+      .join("; ");
+    log(`${profile.id}: fingerprint fields unavailable (${Object.keys(sample.errors!).join(", ")}) — ${detail}`);
+  }
   try {
     save(profile.id, observed, verdict);
   } catch (err) {

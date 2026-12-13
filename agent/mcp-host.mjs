@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -219,6 +220,104 @@ const ALIAS_TOOLS = [
   },
 ];
 
+const ALIAS_TOOL_MAP = new Map(ALIAS_TOOLS.map((tool) => [tool.name, tool]));
+
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function schemaTypeMatches(schema, value) {
+  if (!schema?.type) return false;
+  if (schema.type === "null") return value === null;
+  if (schema.type === "array") return Array.isArray(value);
+  if (schema.type === "object") return isPlainObject(value);
+  return typeof value === schema.type;
+}
+
+function validateAgainstSchema(schema, value, path, toolName) {
+  if (!schema) return;
+  if (Array.isArray(schema.anyOf)) {
+    const errors = [];
+    let matchedTypeError;
+    for (const branch of schema.anyOf) {
+      try {
+        validateAgainstSchema(branch, value, path, toolName);
+        return;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (schemaTypeMatches(branch, value) && !matchedTypeError) matchedTypeError = message;
+        errors.push(message);
+      }
+    }
+    throw new Error(matchedTypeError || errors[0] || `invalid value for ${path || "arguments"} in ${toolName}`);
+  }
+  if (schema.type === "null") {
+    if (value !== null) throw new Error(`${path} must be null`);
+    return;
+  }
+  if (schema.type === "string") {
+    if (typeof value !== "string") throw new Error(`${path} must be a string`);
+    if (typeof schema.minLength === "number" && value.length < schema.minLength) {
+      throw new Error(`${path} must be a non-empty string`);
+    }
+    if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+      throw new Error(`${path} must be one of: ${schema.enum.join(", ")}`);
+    }
+    if (typeof schema.pattern === "string" && !(new RegExp(schema.pattern)).test(value)) {
+      throw new Error(`${path} has an invalid format`);
+    }
+    return;
+  }
+  if (schema.type === "boolean") {
+    if (typeof value !== "boolean") throw new Error(`${path} must be a boolean`);
+    return;
+  }
+  if (schema.type === "array") {
+    if (!Array.isArray(value)) throw new Error(`${path} must be an array`);
+    if (schema.items) {
+      for (let i = 0; i < value.length; i++) {
+        validateAgainstSchema(schema.items, value[i], `${path}[${i}]`, toolName);
+      }
+    }
+    return;
+  }
+  if (schema.type === "object") {
+    if (!isPlainObject(value)) {
+      throw new Error(`${path || "arguments"} must be an object`);
+    }
+    const props = schema.properties ?? {};
+    if (Array.isArray(schema.required)) {
+      for (const key of schema.required) {
+        if (value[key] === undefined) {
+          throw new Error(`missing required argument "${path ? `${path}.${key}` : key}" for ${toolName}`);
+        }
+      }
+    }
+    if (schema.additionalProperties === false) {
+      for (const key of Object.keys(value)) {
+        if (!Object.prototype.hasOwnProperty.call(props, key)) {
+          const fullPath = path ? `${path}.${key}` : key;
+          const hint = key === "preProxy"
+            ? " (use top-level preProxyMode and preProxyUri)"
+            : "";
+          throw new Error(`unexpected argument "${fullPath}" for ${toolName}${hint}`);
+        }
+      }
+    }
+    for (const [key, propSchema] of Object.entries(props)) {
+      if (value[key] !== undefined) {
+        validateAgainstSchema(propSchema, value[key], path ? `${path}.${key}` : key, toolName);
+      }
+    }
+  }
+}
+
+export function validateAliasToolArguments(toolName, args) {
+  const tool = ALIAS_TOOL_MAP.get(toolName);
+  if (!tool) return;
+  validateAgainstSchema(tool.inputSchema, args, "", toolName);
+}
+
 function toolResult(value) {
   return {
     content: [{ type: "text", text: JSON.stringify(value) }],
@@ -345,6 +444,9 @@ export async function createAliasModeMcp(options = {}) {
     const name = request.params.name;
     const args = request.params.arguments ?? {};
     try {
+      if (ALIAS_TOOL_MAP.has(name)) {
+        validateAliasToolArguments(name, args);
+      }
       if (name === "aliasmode_profiles_list") {
         return toolResult(await runtime.call("profiles.list"));
       }
@@ -488,7 +590,18 @@ async function main() {
   await host.server.connect(new StdioServerTransport());
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+export function isDirectEntrypoint(argv1 = process.argv[1], moduleUrl = import.meta.url) {
+  if (!argv1) return false;
+  const realpath = realpathSync.native ?? realpathSync;
+  try {
+    return pathToFileURL(realpath(argv1)).href === pathToFileURL(realpath(fileURLToPath(moduleUrl))).href;
+  } catch {
+    const a = pathToFileURL(argv1).href;
+    return process.platform === "win32" ? a.toLowerCase() === moduleUrl.toLowerCase() : a === moduleUrl;
+  }
+}
+
+if (isDirectEntrypoint(process.argv[1], import.meta.url)) {
   main().catch((error) => {
     console.error(`AliasMode MCP could not start: ${safeError(error)}`);
     console.error("Run AliasMode setup again or open the app once.");

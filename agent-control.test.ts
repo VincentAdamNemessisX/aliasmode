@@ -389,3 +389,74 @@ test.each([
     ["firefox", undefined],
   ]);
 });
+
+test("agent roster certifies running and reports an uncertifiable row as uncertain", async () => {
+  const base = { name: "x", group: "", platform: "", tags: [] as string[], proxy: null, engine: "chromium" as const };
+  const session = new AgentControlSession({
+    launcher: {
+      reconcileOrphans: async () => {},
+      launchSnapshot: (id: string) => id === "live"
+        ? { running: true, state: "running" as const }
+        : { running: false, state: "uncertain" as const },
+    },
+    store: {
+      listProfiles: () => [
+        { ...base, id: "live", name: "Live" },
+        { ...base, id: "maybe", name: "Maybe" },
+      ],
+      getLaunch: (id: string) => id === "live"
+        ? { profileId: "live", pid: 9, debugPort: 9333, ws: "ws://x", startedAt: 1 }
+        : { profileId: "maybe", pid: 10, debugPort: 9444, ws: "ws://y", startedAt: 2 },
+    },
+    admission: { run: async (_operation: unknown, fn: () => Promise<unknown>) => await fn() },
+  } as any);
+
+  const listed = await session.enqueue(wire("profiles.list")) as any;
+  expect(listed.ok).toBe(true);
+  const [live, maybe] = listed.result.profiles;
+  expect(live).toMatchObject({ id: "live", running: true, state: "running", debugPort: 9333 });
+  expect(maybe).toMatchObject({ id: "maybe", running: false, state: "uncertain" });
+  // An unproven browser never hands out a control port.
+  expect(maybe.debugPort).toBeUndefined();
+});
+
+test("closing a profile whose launch row already vanished is idempotent", async () => {
+  const h = harness({ active: false });
+  const closed = await h.session.enqueue(wire("browser.close", { profileId: "profile1" })) as any;
+  expect(closed.ok).toBe(true);
+  expect(closed.result).toMatchObject({ profileId: "profile1", closed: true });
+});
+
+test("profiles.create and profiles.update reject undeclared preProxy fields instead of silently dropping them", async () => {
+  const h = harness();
+  const badInput = await h.session.enqueue(wire("profiles.create", {
+    input: {
+      name: "Bad",
+      proxy: { type: "http", host: "exit.example.com", port: "9098" },
+      preProxy: { type: "http", host: "pre.example.com", port: "9097" },
+    },
+  })) as any;
+  expect(badInput).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+  expect(badInput.error.message).toContain("preProxyMode");
+
+  const badNested = await h.session.enqueue(wire("profiles.create", {
+    input: {
+      name: "BadNested",
+      proxy: {
+        type: "http",
+        host: "exit.example.com",
+        port: "9098",
+        preProxy: { type: "http", host: "127.0.0.1", port: "9097" },
+      },
+    },
+  })) as any;
+  expect(badNested).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+  expect(badNested.error.message).toContain("preProxyMode");
+
+  const badUpdate = await h.session.enqueue(wire("profiles.update", {
+    profileId: "profile1",
+    preProxy: { type: "http", host: "pre.example.com", port: "9097" },
+  })) as any;
+  expect(badUpdate).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+  expect(badUpdate.error.message).toContain("preProxyMode");
+});

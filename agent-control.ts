@@ -83,6 +83,7 @@ type SafeProfile = {
   /** Redacted host:port or Mihomo node label, never credentials or unnamed server addresses. */
   proxy?: string | null;
   proxyMode?: "direct" | "local-clash" | "node";
+  preProxyMode?: "none" | "local-clash" | "node";
   running: boolean;
   engine?: "firefox";
   capabilities?: readonly string[];
@@ -196,6 +197,34 @@ export function parseAgentControlRequest(raw: string | Uint8Array): AgentControl
 
 export function validAgentAuthorization(header: string | null, nonce: string): boolean {
   return /^[a-f0-9]{64}$/.test(nonce) && header === `Bearer ${nonce}`;
+}
+
+const ALLOWED_CREATE_PARAMS = new Set([
+  "input", "temporary", "proxyFrom", "proxyMode", "proxyUri", "preProxyMode", "preProxyUri",
+]);
+const ALLOWED_CREATE_INPUT_FIELDS = new Set([
+  "name", "group", "platform", "engine", "chromiumRuntime", "screen", "proxy",
+]);
+const ALLOWED_INLINE_PROXY_FIELDS = new Set([
+  "type", "host", "port", "user", "pass",
+]);
+const ALLOWED_UPDATE_PARAMS = new Set([
+  "profileId", "set", "proxyFrom", "proxyMode", "proxyUri", "preProxyMode", "preProxyUri",
+]);
+
+function assertAllowedKeys(
+  value: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  context: string,
+): void {
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      const hint = key === "preProxy"
+        ? " (use top-level preProxyMode and preProxyUri)"
+        : "";
+      throw agentError("invalid_request", `unexpected field "${key}" in ${context}${hint}`);
+    }
+  }
 }
 
 function parseRemoteProxyUri(uri: string, fieldName: "proxyUri" | "preProxyUri"): ProxySpec {
@@ -420,6 +449,7 @@ export class AgentControlSession {
   }
 
   private async updateProfile(params: Record<string, unknown>) {
+    assertAllowedKeys(params, ALLOWED_UPDATE_PARAMS, "profiles.update");
     const profileId = stringParam(params, "profileId");
     const set = { ...object(params.set ?? {}) };
     const hasSetProxy = set.proxy !== undefined;
@@ -535,13 +565,34 @@ export class AgentControlSession {
     return await (this.deps.firefoxCall ?? callFirefoxOwner)(launch.firefoxOwner, operation, payload);
   }
 
+  /**
+   * Certified status for roster answers. A stored launch row is not proof that a
+   * browser is alive; only the launcher's fresh proof is. Doubles that predate
+   * the proof ledger fall back to the row.
+   */
+  private launchStatus(profileId: string): { running: boolean; state: "running" | "uncertain" | "closed" } {
+    const snapshot = (this.deps.launcher as {
+      launchSnapshot?: (id: string) => { running: boolean; state: "running" | "uncertain" | "closed" };
+    }).launchSnapshot?.(profileId);
+    if (snapshot) return snapshot;
+    return this.deps.store.getLaunch(profileId)
+      ? { running: true, state: "running" }
+      : { running: false, state: "closed" };
+  }
+
   private async listProfiles(): Promise<SafeProfile[]> {
     await this.deps.launcher.reconcileOrphans();
     return this.deps.store.listProfiles().map((profile) => {
       const launch = this.deps.store.getLaunch(profile.id);
+      const status = this.launchStatus(profile.id);
       const proxyMode: "direct" | "local-clash" | "node" = !profile.proxy
         ? "direct"
         : profile.proxy.mode === "local-clash"
+          ? "local-clash"
+          : "node";
+      const preProxyMode: "none" | "local-clash" | "node" = !profile.proxy?.preProxy
+        ? "none"
+        : profile.proxy.preProxy.mode === "local-clash"
           ? "local-clash"
           : "node";
       const safeProxy = !profile.proxy
@@ -559,8 +610,14 @@ export class AgentControlSession {
         tags: profile.tags ?? [],
         proxy: safeProxy,
         proxyMode,
-        running: !!launch,
-        ...(launch ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless } : {}),
+        preProxyMode,
+        // A stored launch row is not proof of life; only the launcher's fresh
+        // proof is. Unproven rows report "uncertain" and expose no control port.
+        running: status.running,
+        state: status.state,
+        ...(launch && status.running
+          ? { ...(isFirefoxEngine(launch) ? firefoxPublicFields() : { debugPort: launch.debugPort }), headless: launch.headless }
+          : {}),
       };
     });
   }
@@ -573,10 +630,15 @@ export class AgentControlSession {
   }
 
   private async createProfile(params: Record<string, unknown>): Promise<{ id: string; temporary: boolean }> {
+    assertAllowedKeys(params, ALLOWED_CREATE_PARAMS, "profiles.create");
     const input = { ...object(params.input ?? {}) };
+    assertAllowedKeys(input, ALLOWED_CREATE_INPUT_FIELDS, "profiles.create input");
     const temporary = params.temporary === true;
     if (input.proxy !== undefined && input.proxy !== null && (typeof input.proxy !== "object" || Array.isArray(input.proxy))) {
       throw agentError("invalid_request", "proxy must be a proxy object (use proxyUri for Mihomo share URIs)");
+    }
+    if (input.proxy && typeof input.proxy === "object") {
+      assertAllowedKeys(input.proxy as Record<string, unknown>, ALLOWED_INLINE_PROXY_FIELDS, "profiles.create proxy");
     }
     const hasInlineProxy = input.proxy !== undefined && input.proxy !== null
       && Object.keys(input.proxy as Record<string, unknown>).length > 0;
@@ -713,8 +775,26 @@ export class AgentControlSession {
     return await this.deps.admission.run(
       { kind: "stop", profileIds: [profileId] },
       async () => {
+        const launchRow = this.deps.store.getLaunch(profileId);
+        if (!launchRow) {
+          // The launch row disappeared under us (crash, SIGKILL, reconcile). If
+          // nothing is certified alive, this close is already true: drop the
+          // connection's ownership and succeed instead of failing with
+          // browser_changed on a race the caller cannot observe. A temporary
+          // profile is still deleted, so the caller sees the same result as a
+          // normal close of a temporary profile.
+          const certified = await this.deps.launcher.certifiedActive(profileId).catch(() => false);
+          if (!certified) {
+            this.openedByConnection.delete(profileId);
+            this.openedEndpoints.delete(profileId);
+            this.attachedExisting.delete(profileId);
+            const temporary = this.deps.store.listAgentTemporary().includes(profileId);
+            const deleted = temporary ? await this.deleteClosedProfile(profileId) : false;
+            return { profileId, closed: true as const, deleted };
+          }
+        }
         const expected = expectedEndpoint ?? this.openedEndpoints.get(profileId);
-        if (expected && this.deps.store.getLaunch(profileId)?.ws !== expected) {
+        if (expected && launchRow?.ws !== expected) {
           this.openedByConnection.delete(profileId);
           this.openedEndpoints.delete(profileId);
           throw agentError("browser_changed", "The browser instance changed; the current browser was left open");
