@@ -407,7 +407,7 @@ test("all MCP tool schemas avoid empty enum strings for strict LLM clients", asy
   await host.close();
 });
 
-test("isDirectEntrypoint recognizes symlinked paths to mcp-host.mjs", async () => {
+test("isDirectEntrypoint recognizes symlinked and case-variant paths to mcp-host.mjs", async () => {
   const { mkdtempSync, rmSync, symlinkSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { dirname, join } = await import("node:path");
@@ -422,6 +422,9 @@ test("isDirectEntrypoint recognizes symlinked paths to mcp-host.mjs", async () =
     const symlinkedHost = join(linkDir, "mcp-host.mjs");
     expect(isDirectEntrypoint(realHost, moduleUrl)).toBe(true);
     expect(isDirectEntrypoint(symlinkedHost, moduleUrl)).toBe(true);
+    if (process.platform === "darwin" && realHost.startsWith("/Users/")) {
+      expect(isDirectEntrypoint(realHost.replace(/^\/Users\//, "/users/"), moduleUrl)).toBe(true);
+    }
     expect(isDirectEntrypoint(join(dir, "other.mjs"), moduleUrl)).toBe(false);
     expect(isDirectEntrypoint(undefined, moduleUrl)).toBe(false);
   } finally {

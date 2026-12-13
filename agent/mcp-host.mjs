@@ -592,10 +592,12 @@ async function main() {
 
 export function isDirectEntrypoint(argv1 = process.argv[1], moduleUrl = import.meta.url) {
   if (!argv1) return false;
+  const realpath = realpathSync.native ?? realpathSync;
   try {
-    return pathToFileURL(realpathSync(argv1)).href === pathToFileURL(realpathSync(fileURLToPath(moduleUrl))).href;
+    return pathToFileURL(realpath(argv1)).href === pathToFileURL(realpath(fileURLToPath(moduleUrl))).href;
   } catch {
-    return moduleUrl === pathToFileURL(argv1).href;
+    const a = pathToFileURL(argv1).href;
+    return process.platform === "win32" ? a.toLowerCase() === moduleUrl.toLowerCase() : a === moduleUrl;
   }
 }
 

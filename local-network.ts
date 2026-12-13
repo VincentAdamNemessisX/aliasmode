@@ -242,23 +242,27 @@ export async function detectLocalClashProxies(): Promise<DetectedLocalProxy[]> {
 }
 
 function escapeRegexPath(value: string): string {
-  // Never emit literal "(" or ")" inside PROCESS-PATH-REGEX because Mihomo's
-  // AND,((...),(...)),DIRECT rule parser splits on nested parentheses.
+  // Never emit literal "(", ")", ",", or control chars inside PROCESS-PATH-REGEX:
+  // Mihomo's AND,((...),(...)),DIRECT rule parser splits on nested parens and trims
+  // spaces adjacent to commas, and raw CR/LF breaks YAML / rule parsing.
   return value
     .replace(/[.*+?^${}|[\]\\]/g, "\\$&")
     .replace(/\(/g, "\\x28")
     .replace(/\)/g, "\\x29")
-    .replace(/`/g, "\\x60");
+    .replace(/,/g, "\\x2c")
+    .replace(/`/g, "\\x60")
+    .replace(/[\x00-\x1f\x7f]/g, (ch) => `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`);
 }
 
 function escapeWindowsRegexPath(value: string): string {
-  const driveMatch = value.match(/^([A-Za-z]):(.*)$/);
+  const normalized = value.replace(/^\\\\\?\\/, "").replace(/\//g, "\\");
+  const driveMatch = normalized.match(/^([A-Za-z]):([\s\S]*)$/);
   if (driveMatch) {
     const letter = driveMatch[1]!;
     const driveClass = `[${letter.toUpperCase()}${letter.toLowerCase()}]:`;
     return `${driveClass}${escapeRegexPath(driveMatch[2]!)}`;
   }
-  return escapeRegexPath(value);
+  return escapeRegexPath(normalized);
 }
 
 function formatYamlRuleItem(rule: string): string {
@@ -324,9 +328,12 @@ export function buildClashTunRuleList(
           `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/firefox$)),DIRECT`,
           `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^.*/firefox/aliasmode$)),DIRECT`,
         ];
-  const configuredFirefox = options.firefoxBinaryPath !== undefined
+  const rawConfiguredFirefox = options.firefoxBinaryPath !== undefined
     ? options.firefoxBinaryPath.trim()
     : (platform === process.platform ? (process.env.ALIASMODE_FIREFOX_BINARY_PATH?.trim() ?? "") : "");
+  const configuredFirefox = rawConfiguredFirefox
+    ? (platform === process.platform ? resolve(rawConfiguredFirefox) : rawConfiguredFirefox)
+    : "";
   if (configuredFirefox) {
     const escapedFf = platform === "win32"
       ? `^${escapeWindowsRegexPath(configuredFirefox)}$`

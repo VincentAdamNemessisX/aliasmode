@@ -649,26 +649,39 @@ describe("Mihomo config builder & real sidecar relay", () => {
     const matchesAny = (list: string[], candidate: string) =>
       list.some((r) => extractPathRegex(r)?.test(candidate) === true);
 
-    // Bundled AliasMode Firefox paths must match TUN bypass rules on all three platforms (PR #8 P2-1)
+    // Bundled AliasMode Firefox paths must match TUN bypass rules on all three platforms (PR #8 P2-1 / P2-2 / P3-1)
     expect(matchesAny(rules, "/usr/lib/AliasMode/firefox/aliasmode")).toBe(true);
-    const macRules = buildClashTunRuleList("/Users/u/Library/Application Support/com.aliasmode.desktop", {
+    const customMacFf = "/opt/custom/browser/firefox-darwin-arm64-abc/AliasMode.app/Contents/MacOS/aliasmode";
+    const macRules = buildClashTunRuleList("/Users/Doe, John/Library/Application Support/com.aliasmode.desktop", {
       platform: "darwin",
       includeHostExternalBinary: false,
-      firefoxBinaryPath: "/opt/custom/AliasMode.app/Contents/Resources/firefox/AliasMode.app/Contents/MacOS/aliasmode",
+      firefoxBinaryPath: customMacFf,
     });
     expect(matchesAny(macRules, "/Applications/AliasMode.app/Contents/Resources/firefox/AliasMode.app/Contents/MacOS/aliasmode")).toBe(true);
-    expect(matchesAny(macRules, "/Users/u/Library/Application Support/com.aliasmode.desktop/runtimes/chromium-155.0.8059.85-aliasmode.5-branded/Chromium.app/Contents/MacOS/Chromium")).toBe(true);
-    expect(matchesAny(macRules, "/opt/custom/AliasMode.app/Contents/Resources/firefox/AliasMode.app/Contents/MacOS/aliasmode")).toBe(true);
-    const winRules = buildClashTunRuleList("C:\\Users\\u\\AppData\\Roaming\\com.aliasmode.desktop", {
-      platform: "win32",
+    expect(matchesAny(macRules, "/Users/Doe, John/Library/Application Support/com.aliasmode.desktop/runtimes/chromium-155.0.8059.85-aliasmode.5-branded/Chromium.app/Contents/MacOS/Chromium")).toBe(true);
+    expect(matchesAny(macRules, customMacFf)).toBe(true);
+    // Comma & control chars must be hex-escaped (no raw "," or "\n" breaking Mihomo rule/YAML parsing)
+    expect(macRules.some((r) => r.includes("Doe\\x2c John"))).toBe(true);
+    const ctrlRules = buildClashTunRuleList("/Users/a, b\nc/state", {
+      platform: "darwin",
       includeHostExternalBinary: false,
     });
-    expect(matchesAny(winRules, "C:\\Users\\u\\AppData\\Local\\AliasMode\\firefox\\aliasmode.exe")).toBe(true);
-    // Validate every platform's rules against real Mihomo when available
+    expect(ctrlRules.every((r) => !r.includes("\n") && !r.includes("\r"))).toBe(true);
+    expect(ctrlRules.some((r) => r.includes("a\\x2c b\\x0ac"))).toBe(true);
+
+    const winRules = buildClashTunRuleList("\\\\?\\C:/Users/Smith, Jane/AppData/Roaming/com.aliasmode.desktop", {
+      platform: "win32",
+      includeHostExternalBinary: false,
+      firefoxBinaryPath: "\\\\?\\D:/Tools/MyAlias/firefox-win/aliasmode.exe",
+    });
+    expect(matchesAny(winRules, "C:\\Users\\Smith, Jane\\AppData\\Local\\AliasMode\\firefox\\aliasmode.exe")).toBe(true);
+    expect(matchesAny(winRules, "d:\\Tools\\MyAlias\\firefox-win\\aliasmode.exe")).toBe(true);
+    expect(winRules.some((r) => r.includes("Smith\\x2c Jane"))).toBe(true);
+    // Validate every platform's rules (including comma & newline-escaped paths) against real Mihomo when available
     if (detectedBinary && existsSync(detectedBinary)) {
       const dir = mkdtempSync(join(tmpdir(), "aliasmode-tun-rules-"));
       try {
-        for (const [label, rlist] of [["darwin", macRules], ["linux", rules], ["win32", winRules]] as const) {
+        for (const [label, rlist] of [["darwin", macRules], ["darwin-ctrl", ctrlRules], ["linux", rules], ["win32", winRules]] as const) {
           const cfgPath = join(dir, `${label}.json`);
           writeFileSync(cfgPath, JSON.stringify({
             "mixed-port": 0,
