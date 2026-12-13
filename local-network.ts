@@ -300,9 +300,11 @@ export function buildClashTunRuleList(
   const joinTargetPath = (root: string, leaf: string): string =>
     platform === "win32" && process.platform !== "win32"
       ? `${root.replace(/[\\/]+$/, "")}\\${leaf}`
-      : join(resolve(root), leaf);
+      : platform !== "win32" && process.platform === "win32"
+        ? `${root.replace(/[\\/]+$/, "")}/${leaf}`
+        : join(resolve(root), leaf);
   const browserRoot = (options.browserRoot
-    ?? (configuredStateRoot && resolve(stateRoot) === configuredStateRoot
+    ?? (platform === process.platform && configuredStateRoot && resolve(stateRoot) === configuredStateRoot
       ? defaultMihomoRuntimeRoot()
       : joinTargetPath(stateRoot, "browser"))).replace(/[\\/]+$/, "");
   const runtimesRoot = (options.runtimesRoot ?? joinTargetPath(stateRoot, "runtimes")).replace(/[\\/]+$/, "");
