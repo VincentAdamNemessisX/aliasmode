@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { fileURLToPath } from "node:url";
 import { availableLanguages, detectLanguage, languageNativeName, translate } from "./i18n.tsx";
 import enUS from "./locales/en-US.json";
 import zhCN from "./locales/zh-CN.json";
@@ -91,7 +92,7 @@ test("detectLanguage matches the system language exactly, then by primary tag", 
 });
 
 test("every t() key used in the web source is translated", async () => {
-  const files = await Array.fromAsync(new Bun.Glob("*.{ts,tsx}").scan(new URL(".", import.meta.url).pathname));
+  const files = await Array.fromAsync(new Bun.Glob("*.{ts,tsx}").scan(fileURLToPath(new URL(".", import.meta.url))));
   const sources = await Promise.all(files.map((file) => Bun.file(new URL(`./${file}`, import.meta.url)).text()));
   const keys = new Set<string>();
   for (const src of sources) {

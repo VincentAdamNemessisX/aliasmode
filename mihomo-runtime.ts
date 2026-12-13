@@ -176,7 +176,7 @@ function findInPath(name: string): string | null {
 function isExecutableFile(candidate: string, platform: NodeJS.Platform): boolean {
   const st = statSync(candidate, { throwIfNoEntry: false });
   if (!st || !st.isFile()) return false;
-  if (platform === "win32") return true;
+  if (platform === "win32" || process.platform === "win32") return true;
   return (st.mode & 0o111) !== 0;
 }
 
