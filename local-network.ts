@@ -242,23 +242,27 @@ export async function detectLocalClashProxies(): Promise<DetectedLocalProxy[]> {
 }
 
 function escapeRegexPath(value: string): string {
-  // Never emit literal "(" or ")" inside PROCESS-PATH-REGEX because Mihomo's
-  // AND,((...),(...)),DIRECT rule parser splits on nested parentheses.
+  // Never emit literal "(", ")", ",", or control chars inside PROCESS-PATH-REGEX:
+  // Mihomo's AND,((...),(...)),DIRECT rule parser splits on nested parens and trims
+  // spaces adjacent to commas, and raw CR/LF breaks YAML / rule parsing.
   return value
     .replace(/[.*+?^${}|[\]\\]/g, "\\$&")
     .replace(/\(/g, "\\x28")
     .replace(/\)/g, "\\x29")
-    .replace(/`/g, "\\x60");
+    .replace(/,/g, "\\x2c")
+    .replace(/`/g, "\\x60")
+    .replace(/[\x00-\x1f\x7f]/g, (ch) => `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`);
 }
 
 function escapeWindowsRegexPath(value: string): string {
-  const driveMatch = value.match(/^([A-Za-z]):(.*)$/);
+  const normalized = value.replace(/^\\\\\?\\/, "").replace(/\//g, "\\");
+  const driveMatch = normalized.match(/^([A-Za-z]):([\s\S]*)$/);
   if (driveMatch) {
     const letter = driveMatch[1]!;
     const driveClass = `[${letter.toUpperCase()}${letter.toLowerCase()}]:`;
     return `${driveClass}${escapeRegexPath(driveMatch[2]!)}`;
   }
-  return escapeRegexPath(value);
+  return escapeRegexPath(normalized);
 }
 
 function formatYamlRuleItem(rule: string): string {
@@ -273,6 +277,8 @@ function formatYamlRuleItem(rule: string): string {
 export interface ClashTunRulesOptions {
   browserRoot?: string;
   runtimesRoot?: string;
+  /** Optional bundled or custom AliasMode Firefox executable path to allow through TUN. */
+  firefoxBinaryPath?: string;
   platform?: NodeJS.Platform;
   /** Include active host external Mihomo binary rule when outside managed browserRoot (default true on matching platform). */
   includeHostExternalBinary?: boolean;
@@ -305,13 +311,36 @@ export function buildClashTunRuleList(
         `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeWindowsRegexPath(browserRoot)}\\\\.*\\\\mihomo\\.exe$)),DIRECT`,
         `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeWindowsRegexPath(runtimesRoot)}\\\\.*\\\\chrome\\.exe$)),DIRECT`,
         `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeWindowsRegexPath(runtimesRoot)}\\\\.*\\\\firefox\\.exe$)),DIRECT`,
+        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^.*\\\\firefox\\\\aliasmode\\.exe$)),DIRECT`,
       ]
-    : [
-        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(browserRoot)}/.*/mihomo$)),DIRECT`,
-        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/chrome$)),DIRECT`,
-        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/Chromium$)),DIRECT`,
-        `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/firefox$)),DIRECT`,
-      ];
+    : platform === "darwin"
+      ? [
+          `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(browserRoot)}/.*/mihomo$)),DIRECT`,
+          `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/chrome$)),DIRECT`,
+          `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/Chromium$)),DIRECT`,
+          `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/firefox$)),DIRECT`,
+          `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^.*/firefox/AliasMode\\.app/Contents/MacOS/aliasmode$)),DIRECT`,
+        ]
+      : [
+          `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(browserRoot)}/.*/mihomo$)),DIRECT`,
+          `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/chrome$)),DIRECT`,
+          `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/Chromium$)),DIRECT`,
+          `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^${escapeRegexPath(runtimesRoot)}/.*/firefox$)),DIRECT`,
+          `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,^.*/firefox/aliasmode$)),DIRECT`,
+        ];
+  const rawConfiguredFirefox = options.firefoxBinaryPath !== undefined
+    ? options.firefoxBinaryPath.trim()
+    : (platform === process.platform ? (process.env.ALIASMODE_FIREFOX_BINARY_PATH?.trim() ?? "") : "");
+  const configuredFirefox = rawConfiguredFirefox
+    ? (platform === process.platform ? resolve(rawConfiguredFirefox) : rawConfiguredFirefox)
+    : "";
+  if (configuredFirefox) {
+    const escapedFf = platform === "win32"
+      ? `^${escapeWindowsRegexPath(configuredFirefox)}$`
+      : `^${escapeRegexPath(configuredFirefox)}$`;
+    const ffRule = `AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,${escapedFf})),DIRECT`;
+    if (!rules.includes(ffRule)) rules.push(ffRule);
+  }
   // When an active external Mihomo binary is resolved on the current host (outside managed browserRoot),
   // add a matching TUN bypass rule for it without nested parentheses (P2-1 / P1-5 fix).
   if (platform === process.platform && options.includeHostExternalBinary !== false) {
