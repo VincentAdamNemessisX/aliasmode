@@ -1493,8 +1493,7 @@ try {
         throw "installed Playwright runtime is missing"
       }
       $checks.browserMetadataHash = $true
-
-
+    }
   }
 
   if (-not $automationPortBlocker.Server.IsBound) {
