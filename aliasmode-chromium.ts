@@ -387,11 +387,11 @@ async function cloneMacosRuntimeDir(source: string, destination: string, deps: A
   }
   const exec = deps.run ?? run;
   try {
-    // APFS copy-on-write clone is near-instant and preserves symlinks/xattrs.
-    await exec([MACOS_CP, "-cR", source, destination]);
+    // APFS copy-on-write clone is near-instant and preserves permissions, symlinks, and xattrs.
+    await exec([MACOS_CP, "-cpR", "--", source, destination]);
   } catch {
     rmSync(destination, { recursive: true, force: true });
-    await exec([MACOS_CP, "-R", source, destination]);
+    await exec([MACOS_CP, "-pR", "--", source, destination]);
   }
 }
 
@@ -633,12 +633,12 @@ async function install(spec: PinnedRuntime, root: string, deps: AliasmodeChromiu
       const manifest = readValidMacosBrandManifest(target, spec);
       if (
         manifest
-        && await hashFile(executable) === manifest.sealedExecutableSha256
-        && (!spec.executableCodeSha256 || await hashCodeSlice(executable) === spec.executableCodeSha256)
+        && await hashFile(executable).catch(() => "") === manifest.sealedExecutableSha256
+        && (!spec.executableCodeSha256 || await hashCodeSlice(executable).catch(() => "") === spec.executableCodeSha256)
       ) {
         return executable;
       }
-    } else if (await hashFile(executable) === spec.executableSha256) {
+    } else if (await hashFile(executable).catch(() => "") === spec.executableSha256) {
       await prepareWindowsAccess(target, deps, platform);
       return executable;
     }
@@ -655,7 +655,7 @@ async function install(spec: PinnedRuntime, root: string, deps: AliasmodeChromiu
   if (needsMacosBrand && spec.legacyDir) {
     const legacyDir = join(root, spec.legacyDir);
     const legacyExecutable = join(legacyDir, spec.executable);
-    if (existsSync(legacyExecutable) && await hashFile(legacyExecutable) === spec.executableSha256) {
+    if (existsSync(legacyExecutable) && await hashFile(legacyExecutable).catch(() => "") === spec.executableSha256) {
       const temp = join(root, `${tempPrefix}${process.pid}-${Date.now()}-${randomUUID()}`);
       const staged = join(temp, "runtime");
       mkdirSync(temp, { recursive: true });

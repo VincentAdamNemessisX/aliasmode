@@ -6262,6 +6262,55 @@ test("macOS branded AliasMode Chromium dual-verifies full-file SHA-256 and Mach-
   await expect((badLauncher as any).verifyConfiguredBinary(true, "aliasmode")).rejects.toThrow("Mach-O code slice mismatch");
   expect(badLogs.some((l) => l.includes("binary_verification failed engine=aliasmode reason=macho_code_slice_mismatch"))).toBe(true);
 
+  // 2b) Negative: forged manifest matching a non-Mach-O binary logs reason=macho_parse_error; mismatched full hash fails first with hash_mismatch.
+  const nonMachoBin = Buffer.from("not-a-macho-executable");
+  writeFileSync(brandedExec, nonMachoBin);
+  const hashMismatchLogs: string[] = [];
+  const hashMismatchLauncher = new ProductionLauncher({
+    store,
+    dataRoot: testDataRoot(store),
+    hostPlatform: "darwin",
+    hostArch: "arm64",
+    chromiumRuntimeRoot: runtimes,
+    ensureAliasmodeChromium: async () => brandedExec,
+    log: (m) => hashMismatchLogs.push(m),
+  });
+  await expect((hashMismatchLauncher as any).verifyConfiguredBinary(true, "aliasmode")).rejects.toThrow("hash mismatch");
+  expect(hashMismatchLogs.some((l) => l.includes("binary_verification failed engine=aliasmode reason=hash_mismatch"))).toBe(true);
+
+  const nonMachoSha = createHash("sha256").update(nonMachoBin).digest("hex");
+  writeFileSync(join(brandedDir, ALIASMODE_CHROMIUM_BRAND_MANIFEST), JSON.stringify({
+    version: 1,
+    displayName: ALIASMODE_CHROMIUM_BRAND_NAME,
+    bundleIdentifier: ALIASMODE_CHROMIUM_BUNDLE_ID,
+    sourceExecutableSha256: mac.executableSha256,
+    codeSliceSha256: ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
+    sealedExecutableSha256: nonMachoSha,
+  }));
+  const parseErrLogs: string[] = [];
+  const parseErrLauncher = new ProductionLauncher({
+    store,
+    dataRoot: testDataRoot(store),
+    hostPlatform: "darwin",
+    hostArch: "arm64",
+    chromiumRuntimeRoot: runtimes,
+    ensureAliasmodeChromium: async () => brandedExec,
+    log: (m) => parseErrLogs.push(m),
+  });
+  await expect((parseErrLauncher as any).verifyConfiguredBinary(true, "aliasmode")).rejects.toThrow("64-bit Mach-O");
+  expect(parseErrLogs.some((l) => l.includes("binary_verification failed engine=aliasmode reason=macho_parse_error"))).toBe(true);
+
+  // Restore valid branded binary & manifest for survivor continuity assertions below.
+  writeFileSync(brandedExec, goodBin);
+  writeFileSync(join(brandedDir, ALIASMODE_CHROMIUM_BRAND_MANIFEST), JSON.stringify({
+    version: 1,
+    displayName: ALIASMODE_CHROMIUM_BRAND_NAME,
+    bundleIdentifier: ALIASMODE_CHROMIUM_BUNDLE_ID,
+    sourceExecutableSha256: mac.executableSha256,
+    codeSliceSha256: ALIASMODE_CHROMIUM_CODE_SLICE_SHA256,
+    sealedExecutableSha256: sealedSha,
+  }));
+
   // 3) Survivor continuity: a live survivor launched from the legacy unbranded dir stays approved even while -branded exists beside it.
   const legacyExec = join(runtimes, "chromium-155.0.8059.85-aliasmode.5", "Chromium.app", "Contents", "MacOS", "Chromium");
   mkdirSync(dirname(legacyExec), { recursive: true });
